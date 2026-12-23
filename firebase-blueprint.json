@@ -1,0 +1,138 @@
+{
+  "projectId": "clonex-45988",
+  "database": "(default)",
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Authenticated ClonerX user profile and read-only plan mirror",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 254 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "plan": { "type": "string", "enum": ["free", "starter", "pro", "agency"] },
+        "planStatus": { "type": "string", "enum": ["active", "trialing", "past_due", "canceled"] },
+        "planExpiresAt": { "type": "timestamp" },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["uid", "email", "displayName", "photoURL", "role", "plan", "planStatus", "createdAt", "updatedAt"]
+    },
+    "Subscription": {
+      "title": "Subscription Entitlement",
+      "description": "Authoritative billing entitlement record (server/admin write only)",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "plan": { "type": "string", "enum": ["free", "starter", "pro", "agency"] },
+        "status": { "type": "string", "enum": ["active", "trialing", "past_due", "canceled"] },
+        "provider": { "type": "string", "maxLength": 64 },
+        "externalCustomerId": { "type": "string", "maxLength": 128 },
+        "externalSubscriptionId": { "type": "string", "maxLength": 128 },
+        "currentPeriodEnd": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["uid", "plan", "status", "updatedAt"]
+    },
+    "Project": {
+      "title": "Cloned Project",
+      "description": "Metadata document for a user-owned cloned landing page",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "mode": { "type": "string", "enum": ["live", "template"] },
+        "renderMode": { "type": "string", "enum": ["static", "browser"] },
+        "sourceUrl": { "type": "string", "maxLength": 2048 },
+        "finalUrl": { "type": "string", "maxLength": 2048 },
+        "domain": { "type": "string", "maxLength": 255 },
+        "title": { "type": "string", "maxLength": 300 },
+        "pageType": { "type": "string", "enum": ["sales", "vsl", "capture", "checkout"] },
+        "checkoutCount": { "type": "integer", "minimum": 0 },
+        "buttonsCount": { "type": "integer", "minimum": 0 },
+        "imagesCount": { "type": "integer", "minimum": 0 },
+        "videosCount": { "type": "integer", "minimum": 0 },
+        "htmlChunkCount": { "type": "integer", "minimum": 0, "maximum": 12 },
+        "htmlByteLength": { "type": "integer", "minimum": 0, "maximum": 9000000 },
+        "hasLocalOnlyData": { "type": "boolean" },
+        "warnings": { "type": "array", "maxItems": 10 },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "mode",
+        "sourceUrl",
+        "finalUrl",
+        "domain",
+        "title",
+        "pageType",
+        "checkoutCount",
+        "buttonsCount",
+        "imagesCount",
+        "videosCount",
+        "htmlChunkCount",
+        "htmlByteLength",
+        "hasLocalOnlyData",
+        "warnings",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ProjectContentChunk": {
+      "title": "Project Content Chunk",
+      "description": "Chunked HTML or template JSON payload respecting Firestore 1 MiB limit",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "index": { "type": "integer", "minimum": 0, "maximum": 15 },
+        "kind": { "type": "string", "enum": ["rawHtml", "templateJson", "customHtml"] },
+        "data": { "type": "string", "maxLength": 900000 },
+        "updatedAt": { "type": "timestamp" }
+      },
+      "required": ["ownerId", "projectId", "index", "kind", "data", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "Admin Record",
+      "description": "Allowlist document granting administrator privileges (console/server only)",
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      },
+      "required": ["enabled"]
+    }
+  },
+  "firestore": {
+    "collections": {
+      "users": {
+        "path": "/users/{userId}",
+        "entity": "UserProfile",
+        "access": "Owner read/create(free only)/update(profile fields only); Admin full read/update entitlements"
+      },
+      "subscriptions": {
+        "path": "/subscriptions/{userId}",
+        "entity": "Subscription",
+        "access": "Owner read-only; Admin/Backend write-only"
+      },
+      "admins": {
+        "path": "/admins/{userId}",
+        "entity": "AdminRecord",
+        "access": "Owner or Admin read-only; Client writes denied"
+      },
+      "projects": {
+        "path": "/users/{userId}/projects/{projectId}",
+        "entity": "Project",
+        "access": "Owner read/write/delete scoped to own userId"
+      },
+      "projectContent": {
+        "path": "/users/{userId}/projects/{projectId}/content/{chunkId}",
+        "entity": "ProjectContentChunk",
+        "access": "Owner read/write/delete gated by parent project ownership"
+      }
+    }
+  }
+}

@@ -1,0 +1,213 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------------------------------------------------
+    // Core Helpers
+    // ---------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    // Bootstrapped admin requires verified email OR explicit /admins/{uid} doc
+    function isAdmin() {
+      return isSignedIn() && (
+        (request.auth.token.email == 'luis123stort@gmail.com'
+          && request.auth.token.email_verified == true)
+        || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidPlan(plan) {
+      return plan in ['free', 'starter', 'pro', 'agency'];
+    }
+
+    function isValidPlanStatus(status) {
+      return status in ['active', 'trialing', 'past_due', 'canceled'];
+    }
+
+    function isValidProject(data, userId, projectId) {
+      return data.id == projectId
+        && data.ownerId == userId
+        && data.mode in ['live', 'template']
+        && (!('renderMode' in data) || data.renderMode in ['static', 'browser'])
+        && data.sourceUrl is string && data.sourceUrl.size() <= 2048
+        && data.finalUrl is string && data.finalUrl.size() <= 2048
+        && data.domain is string && data.domain.size() <= 255
+        && data.title is string && data.title.size() <= 300
+        && data.pageType in ['sales', 'vsl', 'capture', 'checkout']
+        && data.checkoutCount is int && data.checkoutCount >= 0
+        && data.buttonsCount is int && data.buttonsCount >= 0
+        && data.imagesCount is int && data.imagesCount >= 0
+        && data.videosCount is int && data.videosCount >= 0
+        && data.htmlChunkCount is int && data.htmlChunkCount >= 0 && data.htmlChunkCount <= 12
+        && data.htmlByteLength is int && data.htmlByteLength >= 0 && data.htmlByteLength <= 9000000
+        && data.hasLocalOnlyData is bool
+        && data.warnings is list && data.warnings.size() <= 10;
+    }
+
+    function isValidContentChunk(data, userId, projectId) {
+      return data.ownerId == userId
+        && data.projectId == projectId
+        && data.index is int && data.index >= 0 && data.index < 16
+        && data.kind in ['rawHtml', 'templateJson', 'customHtml']
+        && data.data is string && data.data.size() <= 900000
+        && data.updatedAt == request.time;
+    }
+
+    // ---------------------------------------------------------
+    // /admins/{userId} — read own status or admin; zero client writes
+    // ---------------------------------------------------------
+    match /admins/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // ---------------------------------------------------------
+    // /subscriptions/{userId} — authoritative billing entitlements
+    // Owner can read own plan; only admin/backend can write
+    // ---------------------------------------------------------
+    match /subscriptions/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // /users/{userId} — user profiles (plan & role locked to clients)
+    // ---------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && request.resource.data.keys().hasAll([
+          'uid', 'email', 'displayName', 'photoURL', 'role', 'plan', 'planStatus', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'photoURL', 'role', 'plan', 'planStatus', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.uid == userId
+        && request.resource.data.email is string && request.resource.data.email.size() <= 254
+        && request.resource.data.displayName is string && request.resource.data.displayName.size() <= 120
+        && request.resource.data.photoURL is string && request.resource.data.photoURL.size() <= 500
+        && request.resource.data.role == 'user'
+        && request.resource.data.plan == 'free'
+        && request.resource.data.planStatus == 'active'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if (
+        // Owner can only update safe profile display fields (never plan/role/status/expiration)
+        isOwner(userId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'email', 'displayName', 'photoURL', 'updatedAt'
+        ])
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.plan == resource.data.plan
+        && request.resource.data.planStatus == resource.data.planStatus
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.email is string && request.resource.data.email.size() <= 254
+        && request.resource.data.displayName is string && request.resource.data.displayName.size() <= 120
+        && request.resource.data.photoURL is string && request.resource.data.photoURL.size() <= 500
+        && request.resource.data.updatedAt == request.time
+      ) || (
+        // Admin can update plan entitlements & roles
+        isAdmin()
+        && isValidPlan(request.resource.data.plan)
+        && isValidPlanStatus(request.resource.data.planStatus)
+        && request.resource.data.role in ['user', 'admin']
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+      );
+
+      allow delete: if isAdmin();
+
+      // -------------------------------------------------------
+      // /users/{userId}/projects/{projectId} — owner-isolated cloned pages
+      // -------------------------------------------------------
+      match /projects/{projectId} {
+        allow get, list: if isOwner(userId) || isAdmin();
+
+        allow create: if isOwner(userId)
+          && isValidId(projectId)
+          && request.resource.data.keys().hasAll([
+            'id', 'ownerId', 'mode', 'sourceUrl', 'finalUrl', 'domain', 'title', 'pageType',
+            'checkoutCount', 'buttonsCount', 'imagesCount', 'videosCount',
+            'htmlChunkCount', 'htmlByteLength', 'hasLocalOnlyData', 'warnings',
+            'createdAt', 'updatedAt'
+          ])
+          && request.resource.data.keys().hasOnly([
+            'id', 'ownerId', 'mode', 'renderMode', 'sourceUrl', 'finalUrl', 'domain', 'title', 'pageType',
+            'checkoutCount', 'buttonsCount', 'imagesCount', 'videosCount',
+            'htmlChunkCount', 'htmlByteLength', 'hasLocalOnlyData', 'warnings',
+            'createdAt', 'updatedAt'
+          ])
+          && isValidProject(request.resource.data, userId, projectId)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+
+        allow update: if isOwner(userId)
+          && isValidId(projectId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'mode', 'renderMode', 'sourceUrl', 'finalUrl', 'domain', 'title', 'pageType',
+            'checkoutCount', 'buttonsCount', 'imagesCount', 'videosCount',
+            'htmlChunkCount', 'htmlByteLength', 'hasLocalOnlyData', 'warnings',
+            'updatedAt'
+          ])
+          && isValidProject(request.resource.data, userId, projectId)
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.id == resource.data.id
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time;
+
+        allow delete: if isOwner(userId) || isAdmin();
+
+        // -----------------------------------------------------
+        // /users/{userId}/projects/{projectId}/content/{chunkId}
+        // Chunked HTML & template payload gated by parent project ownership
+        // -----------------------------------------------------
+        match /content/{chunkId} {
+          allow get, list: if isOwner(userId) || isAdmin();
+
+          allow create, update: if isOwner(userId)
+            && isValidId(projectId)
+            && isValidId(chunkId)
+            && exists(/databases/$(database)/documents/users/$(userId)/projects/$(projectId))
+            && request.resource.data.keys().hasAll([
+              'ownerId', 'projectId', 'index', 'kind', 'data', 'updatedAt'
+            ])
+            && request.resource.data.keys().hasOnly([
+              'ownerId', 'projectId', 'index', 'kind', 'data', 'updatedAt'
+            ])
+            && isValidContentChunk(request.resource.data, userId, projectId);
+
+          allow delete: if isOwner(userId) || isAdmin();
+        }
+      }
+    }
+
+    // ---------------------------------------------------------
+    // Default-deny catch-all
+    // ---------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

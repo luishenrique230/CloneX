@@ -1,0 +1,6 @@
+{
+  "name": "ClonerX",
+  "description": "Plataforma SaaS minimalista para clonagem de páginas de vendas, edição visual em tempo real, substituição rápida de links de checkout e exportação offline em ZIP.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
