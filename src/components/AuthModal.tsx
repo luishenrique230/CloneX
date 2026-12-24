@@ -8,6 +8,7 @@ type AuthMode = 'login' | 'signup' | 'reset';
 interface AuthModalProps {
   open: boolean;
   initialMode?: AuthMode;
+  signupsDisabled?: boolean;
   onClose: () => void;
   onAuthenticated?: () => void;
 }
@@ -15,6 +16,7 @@ interface AuthModalProps {
 export function AuthModal({
   open,
   initialMode = 'login',
+  signupsDisabled = false,
   onClose,
   onAuthenticated,
 }: AuthModalProps) {
@@ -82,6 +84,11 @@ export function AuthModal({
 
     if (password.length < 6) {
       setLocalError('A senha precisa ter pelo menos 6 caracteres.');
+      return;
+    }
+
+    if (mode === 'signup' && signupsDisabled) {
+      setLocalError('Novos cadastros estão temporariamente desabilitados pela administração.');
       return;
     }
 

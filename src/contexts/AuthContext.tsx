@@ -92,9 +92,10 @@ function buildFallbackProfile(user: User, overrideName?: string): UserProfileRec
     displayName: overrideName?.trim() || user.displayName || user.email?.split('@')[0] || 'Usuário',
     photoURL: user.photoURL || '',
     role: 'user',
-    plan: 'free',
-    planStatus: 'active',
+    plan: 'trial',
+    planStatus: 'trial_access',
     planExpiresAtMs: null,
+    customMaxProjects: null,
   };
 }
 

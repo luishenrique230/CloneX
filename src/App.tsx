@@ -22,12 +22,14 @@ import {
   migrateLocalProjectsToCloud,
   saveProjectToCloud,
 } from './lib/firestoreService';
-import { canCreateMoreProjects, getPlanDefinition } from './shared/plans';
+import { canCreateMoreProjects, getPlanDefinition, getPlanDisplayName } from './shared/plans';
 import { LandingPage } from './components/LandingPage';
 import { WorkspaceView } from './components/WorkspaceView';
 import { EditorView } from './components/EditorView';
 import { AuthModal } from './components/AuthModal';
 import { AccountModal } from './components/AccountModal';
+import { AdminPanel } from './components/admin/AdminPanel';
+import type { AdminGeneralSettings, AdminPlanRecord } from './shared/admin';
 
 interface CloneApiResponse {
   sourceUrl: string;
@@ -49,8 +51,13 @@ const SAVE_DEBOUNCE_MS = 1600;
 export default function App() {
   const { user, profile, authReady, getIdToken, signOutUser } = useAuth();
 
+  const [pathname, setPathname] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.pathname : '/',
+  );
   const [screen, setScreen] = useState<AppScreen>('landing');
   const [workspaceSection, setWorkspaceSection] = useState<WorkspaceSection>('clone');
+  const [platformGeneral, setPlatformGeneral] = useState<AdminGeneralSettings | null>(null);
+  const [platformPlans, setPlatformPlans] = useState<AdminPlanRecord[]>([]);
   const [pages, setPages] = useState<ClonedPage[]>([]);
   const [activePageId, setActivePageId] = useState<string | null>(null);
 
@@ -67,6 +74,36 @@ export default function App() {
   const saveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const pendingPagesRef = useRef<Map<string, ClonedPage>>(new Map());
   const currentUidRef = useRef<string | null>(null);
+
+  const navigateTo = useCallback((nextPath: string) => {
+    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+    }
+    setPathname(nextPath);
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  useEffect(() => {
+    const onPop = () => setPathname(window.location.pathname);
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetch('/api/platform/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((body: { general?: AdminGeneralSettings; plans?: AdminPlanRecord[] } | null) => {
+        if (!cancelled) {
+          if (body?.general) setPlatformGeneral(body.general);
+          if (Array.isArray(body?.plans)) setPlatformPlans(body.plans);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [pathname]);
 
   const flushPendingSaves = useCallback(async (uidOverride?: string) => {
     const uid = uidOverride || currentUidRef.current;
@@ -173,13 +210,18 @@ export default function App() {
     if (!user || legacyLocalPages.length === 0) return;
     setImportingLegacy(true);
     try {
-      const planId = profile?.plan || 'free';
-      const maxProjects = getPlanDefinition(planId).permissions.maxProjects;
+      const subscriptionsEnabled = Boolean(platformGeneral?.subscriptionsEnabled);
+      const planId = profile?.plan || 'trial';
+      const maxProjects = subscriptionsEnabled
+        ? (typeof profile?.customMaxProjects === 'number'
+            ? profile.customMaxProjects
+            : (getPlanDefinition(planId)?.permissions.maxProjects ?? 0))
+        : -1;
       const remaining = maxProjects === -1 ? -1 : Math.max(0, maxProjects - pages.length);
 
-      if (remaining === 0) {
+      if (subscriptionsEnabled && remaining === 0) {
         setUpgradeNotice(
-          `Seu plano atual (${getPlanDefinition(planId).name}) já atingiu o limite de projetos salvos.`,
+          `Seu acesso atual (${getPlanDisplayName(planId)}) já atingiu o limite de projetos salvos.`,
         );
         setAccountModalOpen(true);
         return;
@@ -295,11 +337,17 @@ export default function App() {
       return;
     }
 
-    const planId = profile?.plan || 'free';
-    const check = canCreateMoreProjects(planId, pages.length);
+    const subscriptionsEnabled = Boolean(platformGeneral?.subscriptionsEnabled);
+    const planId = profile?.plan || 'trial';
+    const check = canCreateMoreProjects(
+      planId,
+      pages.length,
+      subscriptionsEnabled,
+      profile?.customMaxProjects,
+    );
     if (!check.allowed) {
       setUpgradeNotice(
-        `Seu plano ${getPlanDefinition(planId).name} permite até ${check.maxProjects} projetos salvos.`,
+        `Seu acesso atual (${getPlanDisplayName(planId)}) permite até ${check.maxProjects} projetos salvos.`,
       );
       setAccountModalOpen(true);
       return;
@@ -370,6 +418,33 @@ export default function App() {
     setScreen('workspace');
   };
 
+  const isAdminRoute = pathname === '/admin' || pathname.startsWith('/admin/');
+  if (isAdminRoute) {
+    return (
+      <AdminPanel
+        onExitToApp={() => {
+          navigateTo('/');
+        }}
+      />
+    );
+  }
+
+  if (platformGeneral?.maintenanceMode && !profile?.isAdmin) {
+    return (
+      <div className="min-h-screen bg-white text-[#0A0A0A] flex items-center justify-center p-6">
+        <div className="max-w-md w-full text-center space-y-4 border border-[#E5E5E5] rounded-2xl p-8 bg-[#FAFAFA]">
+          <h1 className="font-display font-extrabold text-2xl tracking-[-0.03em]">
+            Em manutenção
+          </h1>
+          <p className="text-sm text-[#525252] leading-relaxed">
+            {platformGeneral.maintenanceMessage ||
+              'Estamos realizando manutenção programada. Voltamos em breve.'}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <>
       {screen === 'editor' && activePage ? (
@@ -384,6 +459,7 @@ export default function App() {
           activeSection={workspaceSection}
           profile={profile}
           userEmail={user.email || ''}
+          subscriptionsEnabled={Boolean(platformGeneral?.subscriptionsEnabled)}
           legacyLocalCount={legacyLocalPages.length}
           importingLegacy={importingLegacy}
           onImportLegacyPages={handleImportLegacyPages}
@@ -391,6 +467,7 @@ export default function App() {
             setUpgradeNotice(null);
             setAccountModalOpen(true);
           }}
+          onOpenAdmin={() => navigateTo('/admin')}
           onSignOut={() => void handleSignOut()}
           onSectionChange={setWorkspaceSection}
           onClonePage={handleClonePage}
@@ -413,6 +490,7 @@ export default function App() {
       <AuthModal
         open={authModalOpen}
         initialMode={authModalMode}
+        signupsDisabled={Boolean(platformGeneral?.signupsDisabled)}
         onClose={() => {
           setAuthModalOpen(false);
           setPendingWorkspaceEntry(false);
@@ -426,6 +504,16 @@ export default function App() {
         open={accountModalOpen}
         projectCount={pages.length}
         upgradeNotice={upgradeNotice}
+        subscriptionsEnabled={Boolean(platformGeneral?.subscriptionsEnabled)}
+        plans={platformPlans}
+        onContactEnterprise={() => {
+          setAccountModalOpen(false);
+          setUpgradeNotice(null);
+          if (user) {
+            setScreen('workspace');
+            setWorkspaceSection('support');
+          }
+        }}
         onClose={() => {
           setAccountModalOpen(false);
           setUpgradeNotice(null);

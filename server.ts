@@ -6,13 +6,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as cheerio from 'cheerio';
 import { chromium } from 'playwright-core';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth, DecodedIdToken } from 'firebase-admin/auth';
+import type { DecodedIdToken } from 'firebase-admin/auth';
 import {
   canCreateMoreProjects,
   getPlanDefinition,
+  getPlanDisplayName,
   getRequiredPlanForFeature,
   hasPlanFeature,
+  normalizePlanId,
   PLAN_ORDER,
   PlanFeatureKey,
   PlanId,
@@ -20,16 +21,14 @@ import {
   PLANS,
   resolveEffectivePlan,
 } from './src/shared/plans.ts';
+import { getAdminFirebase, FIRESTORE_DOCS_BASE } from './server/adminStore.ts';
+import { registerAdminRoutes } from './server/adminRoutes.ts';
+import { PRIMARY_ADMIN_EMAIL, PRIMARY_ADMIN_UID } from './src/shared/admin.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'clonex-45988';
-const firebaseAdminApp =
-  getApps().length > 0 ? getApp() : initializeApp({ projectId: FIREBASE_PROJECT_ID });
-const firebaseAdminAuth = getAuth(firebaseAdminApp);
-
-const FIRESTORE_DOCS_BASE = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents`;
+const { auth: firebaseAdminAuth } = getAdminFirebase();
 
 // In-memory daily clone quota tracker per authenticated uid
 const dailyCloneCounts = new Map<string, { day: string; count: number }>();
@@ -98,6 +97,31 @@ interface AuthoritativeEntitlement {
   status: PlanStatus;
   expired: boolean;
   projectCount: number;
+  subscriptionsEnabled: boolean;
+  customMaxProjects: number | null;
+}
+
+async function fetchSubscriptionsEnabledFlag(idToken?: string): Promise<boolean> {
+  try {
+    const { hasServiceAccount, db } = getAdminFirebase();
+    if (hasServiceAccount && db) {
+      const snap = await db.doc('platform_settings/general').get();
+      return Boolean(snap.exists && snap.data()?.subscriptionsEnabled === true);
+    }
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (idToken) headers.Authorization = `Bearer ${idToken}`;
+    const res = await fetch(`${FIRESTORE_DOCS_BASE}/platform_settings/general`, {
+      method: 'GET',
+      headers,
+    });
+    if (!res.ok) return false;
+    const body = (await res.json()) as {
+      fields?: { subscriptionsEnabled?: { booleanValue?: boolean } };
+    };
+    return body.fields?.subscriptionsEnabled?.booleanValue === true;
+  } catch {
+    return false;
+  }
 }
 
 async function fetchAuthoritativeUserPlan(
@@ -109,43 +133,41 @@ async function fetchAuthoritativeUserPlan(
     Accept: 'application/json',
   };
 
-  let rawPlan: unknown = 'free';
-  let rawStatus: unknown = 'active';
+  let rawPlan: unknown = 'trial';
+  let rawStatus: unknown = 'trial_access';
   let expiresAtMs: number | null = null;
+  let customMaxProjects: number | null = null;
   let projectCount = 0;
 
-  // Query authoritative billing subscription doc first (client write forbidden by firestore.rules)
-  const subPromise = fetch(`${FIRESTORE_DOCS_BASE}/subscriptions/${encodeURIComponent(uid)}`, {
-    method: 'GET',
-    headers: authHeaders,
-  })
-    .then(async (r) => (r.ok ? ((await r.json()) as FirestoreRestDoc) : null))
-    .catch(() => null);
-
-  // Fallback profile doc (plan/status/role immutable to clients in firestore.rules)
-  const userPromise = fetch(`${FIRESTORE_DOCS_BASE}/users/${encodeURIComponent(uid)}`, {
-    method: 'GET',
-    headers: authHeaders,
-  })
-    .then(async (r) => (r.ok ? ((await r.json()) as FirestoreRestDoc) : null))
-    .catch(() => null);
-
-  // Count user's existing projects using masked REST request (no payload bloat)
-  const projCountPromise = fetch(
-    `${FIRESTORE_DOCS_BASE}/users/${encodeURIComponent(uid)}/projects?pageSize=200&mask.fieldPaths=id`,
-    {
+  const [subDoc, userDoc, count, subscriptionsEnabled] = await Promise.all([
+    fetch(`${FIRESTORE_DOCS_BASE}/subscriptions/${encodeURIComponent(uid)}`, {
       method: 'GET',
       headers: authHeaders,
-    },
-  )
-    .then(async (r) => {
-      if (!r.ok) return 0;
-      const body = (await r.json()) as { documents?: unknown[] };
-      return Array.isArray(body.documents) ? body.documents.length : 0;
     })
-    .catch(() => 0);
+      .then(async (r) => (r.ok ? ((await r.json()) as FirestoreRestDoc) : null))
+      .catch(() => null),
+    fetch(`${FIRESTORE_DOCS_BASE}/users/${encodeURIComponent(uid)}`, {
+      method: 'GET',
+      headers: authHeaders,
+    })
+      .then(async (r) => (r.ok ? ((await r.json()) as FirestoreRestDoc) : null))
+      .catch(() => null),
+    fetch(
+      `${FIRESTORE_DOCS_BASE}/users/${encodeURIComponent(uid)}/projects?pageSize=200&mask.fieldPaths=id`,
+      {
+        method: 'GET',
+        headers: authHeaders,
+      },
+    )
+      .then(async (r) => {
+        if (!r.ok) return 0;
+        const body = (await r.json()) as { documents?: unknown[] };
+        return Array.isArray(body.documents) ? body.documents.length : 0;
+      })
+      .catch(() => 0),
+    fetchSubscriptionsEnabledFlag(idToken),
+  ]);
 
-  const [subDoc, userDoc, count] = await Promise.all([subPromise, userPromise, projCountPromise]);
   projectCount = count;
 
   if (userDoc?.fields) {
@@ -160,23 +182,38 @@ async function fetchAuthoritativeUserPlan(
     if (subDoc.fields.currentPeriodEnd) {
       expiresAtMs = parseFirestoreTimestampMs(subDoc.fields.currentPeriodEnd);
     }
+    const rawCustom = (subDoc.fields as Record<string, { mapValue?: { fields?: Record<string, { integerValue?: string }> } }>).customLimits?.mapValue?.fields?.maxProjects?.integerValue;
+    if (rawCustom !== undefined && !Number.isNaN(Number(rawCustom))) {
+      customMaxProjects = Number(rawCustom);
+    }
   }
 
-  const resolved = resolveEffectivePlan(rawPlan, rawStatus, expiresAtMs);
+  const resolved = resolveEffectivePlan(normalizePlanId(rawPlan), rawStatus, expiresAtMs);
   return {
     plan: resolved.plan,
     status: resolved.status,
     expired: resolved.expired,
     projectCount,
+    subscriptionsEnabled,
+    customMaxProjects,
   };
 }
 
 const VALID_PLAN_FEATURES = new Set<PlanFeatureKey>([
+  'cloning',
+  'visualEditor',
+  'checkoutLinks',
+  'htmlExport',
   'cloudSync',
   'zipExport',
   'customCode',
+  'aiPageCreation',
+  'sitePublishing',
+  'subdomains',
   'priorityRender',
   'whiteLabelExport',
+  'prioritySupport',
+  'exclusiveSupport',
   'teamAccess',
 ]);
 
@@ -1292,6 +1329,24 @@ function parseVideoEmbedInfo(
   return null;
 }
 
+function inferVideoUrlFromThumb(thumbUrl: string): string {
+  const input = (thumbUrl || '').trim();
+  if (!input || !/^https?:\/\//i.test(input)) return '';
+  const ytThumb = input.match(
+    /(?:i\d*\.ytimg\.com|img\.youtube\.com)\/vi(?:_webp)?\/([A-Za-z0-9_-]{11})(?:\/|\?|$)/i,
+  );
+  if (ytThumb && ytThumb[1]) return `https://www.youtube.com/watch?v=${ytThumb[1]}`;
+  const vmThumb = input.match(/vumbnail\.com\/(\d{6,12})/i);
+  if (vmThumb && vmThumb[1]) return `https://vimeo.com/${vmThumb[1]}`;
+  const dmThumb = input.match(/dailymotion\.com\/thumbnail\/video\/([A-Za-z0-9]+)/i);
+  if (dmThumb && dmThumb[1]) return `https://www.dailymotion.com/video/${dmThumb[1]}`;
+  const vtThumb = input.match(/images\.converteai\.net\/([a-f0-9-]+)\/players\/([a-f0-9-]+)\/thumbnail/i);
+  if (vtThumb && vtThumb[1] && vtThumb[2]) {
+    return `https://scripts.converteai.net/${vtThumb[1]}/players/${vtThumb[2]}/embed.html`;
+  }
+  return '';
+}
+
 const KNOWN_VIDEO_HOST_REGEX =
   /youtube(?:-nocookie)?\.com|youtu\.be|vimeo\.com|wistia\.(?:com|net)|dailymotion\.com|dai\.ly|loom\.com|pandavideo\.com\.br|converteai\.net|mediadelivery\.net|cloudflarestream\.com|videodelivery\.net/i;
 
@@ -1867,31 +1922,38 @@ async function transformClonedHtml(
       return true;
     }
     const svgs = node.is('svg') ? node : node.find('svg');
-    let hasTriangle = false;
+    let hasPlayShape = false;
     svgs.each((_, s) => {
       const sel = $(s);
       const sLabel = `${sel.attr('aria-label') || ''} ${sel.attr('class') || ''}`.toLowerCase();
-      if (/play/.test(sLabel)) {
-        hasTriangle = true;
+      if (/(?:^|[\s_-])(?:play|lucide-play|fa-play)(?:$|[\s_-])/.test(sLabel)) {
+        hasPlayShape = true;
         return;
       }
-      if (sel.find('polygon').length > 0 && sel.find('path, circle, rect, line').length <= 2) {
-        hasTriangle = true;
-        return;
+      const poly = sel.find('polygon');
+      if (poly.length === 1 && sel.find('path, circle, rect, line').length <= 1) {
+        const pts = (poly.attr('points') || '').trim().split(/[\s,]+/).filter(Boolean);
+        if (pts.length === 6) {
+          hasPlayShape = true;
+          return;
+        }
       }
       sel.find('path').each((__, p) => {
         const d = ($(p).attr('d') || '').replace(/\s+/g, ' ').trim();
-        if (/^M\s*[\d.]+\s*[\d.]+\s*[lLvV][\s\d.,-]*[zZ]$/.test(d) && /(?:M\s*[45678]\s*[2345]\s*[vlL]|M\s*5\s*3\s*l\s*14\s*9|M\s*8\s*5\s*v\s*14|M\s*6\s*4\s*l\s*14\s*8)/i.test(d)) {
-          hasTriangle = true;
+        if (
+          /^(?:M\s*5\s*5\s*a\s*2\s*2|M\s*6\s*3\s*l\s*14\s*9|M\s*5\s*3\s*l\s*14\s*9|M\s*8\s*5\s*v\s*14|M\s*6\s*4\s*l\s*14\s*8|M\s*7\s*4\s*v\s*16)/i.test(d)
+        ) {
+          hasPlayShape = true;
         }
       });
     });
-    return hasTriangle;
+    return hasPlayShape;
   };
 
   $('div, figure').each((_, elem) => {
     const el = $(elem);
     if (el.attr('data-cx-video-box') === 'true' || el.closest('[data-cx-video-box="true"]').length > 0) return;
+    if (el.closest('nav, .offer-topbar').length > 0) return;
     if (el.find('iframe, video, [data-cx-video-box="true"], h1, h2, h3, form, table, ul, ol').length > 0) return;
     const textLen = el.text().replace(/\s+/g, ' ').trim().length;
     if (textLen > 140) return;
@@ -1900,8 +1962,17 @@ async function transformClonedHtml(
     const hasBgImage = /background(?:-image)?\s*:[^;]*url\(/i.test(styleLower);
     if (imgs.length === 0 && !hasBgImage) return;
     if (imgs.length > 1) return;
+    const firstImg = imgs.first();
+    const rawThumb =
+      firstImg.attr('src') ||
+      firstImg.attr('data-src') ||
+      firstImg.attr('data-lazy-src') ||
+      '';
+    const thumbUrl = rawThumb ? resolveAbsoluteUrl(rawThumb, effectiveBaseUrl) : '';
+    const inferredUrl = inferVideoUrlFromThumb(thumbUrl);
+
     const triggerCandidates = el.find('button, [role="button"], .play, [class*="play" i], [aria-label*="play" i], [aria-label*="reproduzir" i], [aria-label*="assistir" i], svg');
-    if (triggerCandidates.length === 0) return;
+    if (triggerCandidates.length === 0 && !inferredUrl) return;
     let playTrigger: ReturnType<typeof $> | null = null;
     triggerCandidates.each((__, cand) => {
       const c = $(cand);
@@ -1911,7 +1982,7 @@ async function transformClonedHtml(
       }
       return undefined;
     });
-    if (!playTrigger) return;
+    if (!playTrigger && !inferredUrl) return;
     // Prefer the tightest wrapper (skip outer wrapper if a direct child div already qualifies)
     const childHasSame = el.children('div, figure').toArray().some((child) => {
       const ch = $(child);
@@ -1920,32 +1991,38 @@ async function transformClonedHtml(
     });
     if (childHasSame) return;
 
-    const firstImg = imgs.first();
-    const rawThumb =
-      firstImg.attr('src') ||
-      firstImg.attr('data-src') ||
-      firstImg.attr('data-lazy-src') ||
-      '';
-    const thumbUrl = rawThumb ? resolveAbsoluteUrl(rawThumb, effectiveBaseUrl) : '';
+    const inferredParsed = inferredUrl ? parseVideoEmbedInfo(inferredUrl) : null;
     const vidId = el.attr('data-cx-id') || `cx-vid-${vidCounter++}`;
     el.attr('data-cx-id', vidId);
     el.attr('data-cx-video-box', 'true');
-    el.attr('data-cx-video-type', 'facade');
-    if (thumbUrl) el.attr('data-cx-video-thumb', thumbUrl);
-    const btnWrap = (playTrigger as ReturnType<typeof $>).closest('button, [role="button"], .play, [class*="play" i]');
-    const btnElem = btnWrap.get(0);
-    if (btnElem && btnElem.type === 'tag' && el.has(btnElem).length > 0) {
-      btnWrap.attr('data-cx-video-trigger', 'true');
+    if (inferredParsed) {
+      el.attr('data-cx-video-url', inferredUrl);
+      el.attr('data-cx-video-embed', inferredParsed.embedUrl);
+      el.attr('data-cx-video-type', inferredParsed.provider);
+      if (inferredParsed.id) el.attr('data-cx-video-id', inferredParsed.id);
+      if (inferredParsed.defaultRatio && !el.attr('data-cx-video-ratio')) {
+        el.attr('data-cx-video-ratio', inferredParsed.defaultRatio);
+      }
     } else {
-      (playTrigger as ReturnType<typeof $>).attr('data-cx-video-trigger', 'true');
+      el.attr('data-cx-video-type', 'facade');
+    }
+    if (thumbUrl) el.attr('data-cx-video-thumb', thumbUrl);
+    if (playTrigger) {
+      const btnWrap = (playTrigger as ReturnType<typeof $>).closest('button, [role="button"], .play, [class*="play" i]');
+      const btnElem = btnWrap.get(0);
+      if (btnElem && btnElem.type === 'tag' && el.has(btnElem).length > 0) {
+        btnWrap.attr('data-cx-video-trigger', 'true');
+      } else {
+        (playTrigger as ReturnType<typeof $>).attr('data-cx-video-trigger', 'true');
+      }
     }
     if (!videos.some((v) => v.id === vidId)) {
       videos.push({
         id: vidId,
-        provider: 'facade',
-        url: '',
-        embedUrl: '',
-        thumbUrl: thumbUrl || undefined,
+        provider: inferredParsed?.provider || 'facade',
+        url: inferredUrl,
+        embedUrl: inferredParsed?.embedUrl || '',
+        thumbUrl: thumbUrl || inferredParsed?.thumbUrl || undefined,
         label: `Vídeo ${videos.length + 1}`,
       });
     }
@@ -2092,6 +2169,18 @@ async function transformClonedHtml(
     el.attr('data-cx-id', `cx-txt-${textCounter++}`);
   });
 
+  // Also tag leaf <div> elements with direct text (e.g., countdown labels, badges, social proof pills)
+  $('div').each((_, elem) => {
+    const el = $(elem);
+    if (el.attr('data-cx-id')) return;
+    if (el.closest('a[href], button, [role="button"], [data-cx-video-box="true"]').length > 0) return;
+    if (el.children('div, p, h1, h2, h3, h4, h5, h6, ul, ol, img, svg, video, iframe, button, a, input, select, textarea').length > 0) return;
+    if (el.find('[data-cx-id]').length > 0) return;
+    const text = el.text().replace(/\s+/g, ' ').trim();
+    if (!text || text.length > 300) return;
+    el.attr('data-cx-id', `cx-txt-${textCounter++}`);
+  });
+
   // Tag FAQ / Accordion question titles universally (Elementor nested accordion <summary>, classic accordion, Bootstrap, Radix, native <details>/<summary>, etc.)
   $('.e-n-accordion-item-title-text, .elementor-accordion-title, .accordion-button, .faq-question, .faq-title, [data-accordion-trigger], [role="tab"]').each((_, elem) => {
     const el = $(elem);
@@ -2183,7 +2272,17 @@ async function transformClonedHtml(
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(
+    express.json({
+      limit: '2mb',
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    }),
+  );
+
+  // Admin API, public platform status, user notifications/tickets, and HMAC payment webhook
+  registerAdminRoutes(app);
 
   app.get('/api/plans', (_req, res) => {
     return res.json({
@@ -2204,10 +2303,11 @@ async function startServer() {
       email: authCtx.decoded.email || '',
       emailVerified: Boolean(authCtx.decoded.email_verified),
       plan: entitlement.plan,
-      planName: planDef.name,
+      planName: getPlanDisplayName(entitlement.plan),
       planStatus: entitlement.status,
+      subscriptionsEnabled: entitlement.subscriptionsEnabled,
       expired: entitlement.expired,
-      permissions: planDef.permissions,
+      permissions: planDef?.permissions || null,
       projectCount: entitlement.projectCount,
       clonesUsedToday: getDailyClonesUsed(uid),
     });
@@ -2226,10 +2326,16 @@ async function startServer() {
     const feature = typeof req.body?.feature === 'string' ? req.body.feature : '';
 
     if (action === 'create_project') {
-      const check = canCreateMoreProjects(entitlement.plan, entitlement.projectCount);
+      const check = canCreateMoreProjects(
+        entitlement.plan,
+        entitlement.projectCount,
+        entitlement.subscriptionsEnabled,
+        entitlement.customMaxProjects,
+      );
       return res.json({
         allowed: check.allowed,
         plan: entitlement.plan,
+        subscriptionsEnabled: entitlement.subscriptionsEnabled,
         projectCount: entitlement.projectCount,
         maxProjects: check.maxProjects,
         requiredPlan: check.requiredPlan || null,
@@ -2238,11 +2344,12 @@ async function startServer() {
 
     if (feature && VALID_PLAN_FEATURES.has(feature as PlanFeatureKey)) {
       const key = feature as PlanFeatureKey;
-      const allowed = hasPlanFeature(entitlement.plan, key);
+      const allowed = hasPlanFeature(entitlement.plan, key, entitlement.subscriptionsEnabled);
       return res.json({
         allowed,
         feature: key,
         plan: entitlement.plan,
+        subscriptionsEnabled: entitlement.subscriptionsEnabled,
         requiredPlan: allowed ? null : getRequiredPlanForFeature(key),
       });
     }
@@ -2250,7 +2357,8 @@ async function startServer() {
     return res.status(400).json({
       error: 'Informe uma ação ou recurso válido para verificação de plano.',
       plan: entitlement.plan,
-      permissions: planDef.permissions,
+      subscriptionsEnabled: entitlement.subscriptionsEnabled,
+      permissions: planDef?.permissions || null,
     });
   });
 
@@ -2263,27 +2371,65 @@ async function startServer() {
     }
 
     const uid = authCtx.decoded.uid;
-    const entitlement = await fetchAuthoritativeUserPlan(uid, authCtx.token);
-    const planDef = getPlanDefinition(entitlement.plan);
+    const isAdminUser =
+      uid === PRIMARY_ADMIN_UID ||
+      authCtx.decoded.admin === true ||
+      (authCtx.decoded.email === PRIMARY_ADMIN_EMAIL && authCtx.decoded.email_verified === true);
 
-    const projectCheck = canCreateMoreProjects(entitlement.plan, entitlement.projectCount);
-    if (!projectCheck.allowed) {
-      return res.status(403).json({
-        error: `Seu plano ${planDef.name} permite até ${projectCheck.maxProjects} projetos salvos. Faça upgrade para continuar clonando.`,
-        upgradeRequired: true,
-        requiredPlan: projectCheck.requiredPlan || 'starter',
-        plan: entitlement.plan,
-      });
+    if (!isAdminUser) {
+      try {
+        const userSnap = await fetch(`${FIRESTORE_DOCS_BASE}/users/${encodeURIComponent(uid)}`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${authCtx.token}`, Accept: 'application/json' },
+        });
+        if (userSnap.ok) {
+          const docBody = (await userSnap.json()) as {
+            fields?: { suspended?: { booleanValue?: boolean } };
+          };
+          if (docBody.fields?.suspended?.booleanValue === true) {
+            return res.status(403).json({
+              error: 'Sua conta está suspensa. Entre em contato com o suporte.',
+            });
+          }
+        }
+      } catch {
+        // Non-fatal check
+      }
     }
 
-    const maxClonesPerDay = planDef.permissions.maxClonesPerDay;
-    const usedToday = getDailyClonesUsed(uid);
-    if (maxClonesPerDay !== -1 && usedToday >= maxClonesPerDay) {
-      return res.status(429).json({
-        error: `Você atingiu o limite diário de ${maxClonesPerDay} clonagens do plano ${planDef.name}.`,
-        upgradeRequired: true,
-        plan: entitlement.plan,
-      });
+    const entitlement = await fetchAuthoritativeUserPlan(uid, authCtx.token);
+    const planDef = getPlanDefinition(entitlement.plan);
+    const planName = getPlanDisplayName(entitlement.plan);
+
+    // Only enforce subscription limits once the admin enables subscriptions
+    if (entitlement.subscriptionsEnabled && !isAdminUser) {
+      const projectCheck = canCreateMoreProjects(
+        entitlement.plan,
+        entitlement.projectCount,
+        true,
+        entitlement.customMaxProjects,
+      );
+      if (!projectCheck.allowed) {
+        return res.status(403).json({
+          error:
+            entitlement.plan === 'trial'
+              ? 'As assinaturas estão ativas. Escolha o plano Standard, Pro ou Enterprise para continuar.'
+              : `Seu plano ${planName} permite até ${projectCheck.maxProjects} projetos salvos. Faça upgrade para continuar clonando.`,
+          upgradeRequired: true,
+          requiredPlan: projectCheck.requiredPlan || 'standard',
+          plan: entitlement.plan,
+        });
+      }
+
+      const maxClonesPerDay = planDef?.permissions.maxClonesPerDay ?? 0;
+      const usedToday = getDailyClonesUsed(uid);
+      if (maxClonesPerDay !== -1 && usedToday >= maxClonesPerDay) {
+        return res.status(429).json({
+          error: `Você atingiu o limite diário de ${maxClonesPerDay} clonagens do plano ${planName}.`,
+          upgradeRequired: true,
+          plan: entitlement.plan,
+        });
+      }
     }
 
     try {

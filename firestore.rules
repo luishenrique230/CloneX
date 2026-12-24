@@ -21,21 +21,23 @@ service cloud.firestore {
         && id.matches('^[a-zA-Z0-9_-]+$');
     }
 
-    // Bootstrapped admin requires verified email OR explicit /admins/{uid} doc
+    // Admin authorization: Primary UID, Firebase Custom Claim, verified primary email, or /admins/{uid}
     function isAdmin() {
       return isSignedIn() && (
-        (request.auth.token.email == 'luis123stort@gmail.com'
+        request.auth.uid == 'XxZH7gzOcgQSuIOkm7cV2hLBwuj1'
+        || request.auth.token.admin == true
+        || (request.auth.token.email == 'luis123stort@gmail.com'
           && request.auth.token.email_verified == true)
         || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
 
     function isValidPlan(plan) {
-      return plan in ['free', 'starter', 'pro', 'agency'];
+      return plan is string && plan.size() >= 1 && plan.size() <= 64 && plan.matches('^[a-z0-9_-]+$');
     }
 
     function isValidPlanStatus(status) {
-      return status in ['active', 'trialing', 'past_due', 'canceled'];
+      return status in ['trial_access', 'active', 'trialing', 'past_due', 'canceled'];
     }
 
     function isValidProject(data, userId, projectId) {
@@ -68,17 +70,16 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------
-    // /admins/{userId} — read own status or admin; zero client writes
+    // /admins/{userId} — authorized admin registry (admin-only writes)
     // ---------------------------------------------------------
     match /admins/{userId} {
       allow get: if isOwner(userId) || isAdmin();
       allow list: if isAdmin();
-      allow create, update, delete: if false;
+      allow create, update, delete: if isAdmin() && userId != 'XxZH7gzOcgQSuIOkm7cV2hLBwuj1';
     }
 
     // ---------------------------------------------------------
     // /subscriptions/{userId} — authoritative billing entitlements
-    // Owner can read own plan; only admin/backend can write
     // ---------------------------------------------------------
     match /subscriptions/{userId} {
       allow get: if isOwner(userId) || isAdmin();
@@ -87,35 +88,129 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------
-    // /users/{userId} — user profiles (plan & role locked to clients)
+    // /plans/{planId} — dynamic platform plans (public read, admin write)
+    // ---------------------------------------------------------
+    match /plans/{planId} {
+      allow get, list: if true;
+      allow create, update, delete: if isAdmin() && isValidId(planId);
+    }
+
+    // ---------------------------------------------------------
+    // /transactions/{txId} — financial ledger (owner reads own, admin manages all)
+    // ---------------------------------------------------------
+    match /transactions/{txId} {
+      allow get: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow list: if isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(txId);
+    }
+
+    // ---------------------------------------------------------
+    // /coupons/{couponId} — discount coupons (admin-only)
+    // ---------------------------------------------------------
+    match /coupons/{couponId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(couponId);
+    }
+
+    // ---------------------------------------------------------
+    // /ai_usage/{logId} — AI usage & cost logs (admin-only)
+    // ---------------------------------------------------------
+    match /ai_usage/{logId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // /announcements/{announcementId} — platform notifications
+    // ---------------------------------------------------------
+    match /announcements/{announcementId} {
+      allow get, list: if isSignedIn() || isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(announcementId);
+    }
+
+    // ---------------------------------------------------------
+    // /support_tickets/{ticketId} — support center
+    // ---------------------------------------------------------
+    match /support_tickets/{ticketId} {
+      allow get: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.status == 'open'
+        && request.resource.data.subject is string && request.resource.data.subject.size() >= 3 && request.resource.data.subject.size() <= 200
+        && request.resource.data.message is string && request.resource.data.message.size() >= 5 && request.resource.data.message.size() <= 4000;
+      allow update: if isAdmin()
+        || (isSignedIn()
+          && resource.data.userId == request.auth.uid
+          && request.resource.data.userId == resource.data.userId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['messages', 'updatedAt']));
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // /platform_settings/{docId} — general is readable; secrets/integrations/ai_limits admin-only
+    // ---------------------------------------------------------
+    match /platform_settings/{docId} {
+      allow get: if docId == 'general' || isAdmin();
+      allow list: if isAdmin();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // /error_logs/{logId} — server/platform error records (admin-only)
+    // ---------------------------------------------------------
+    match /error_logs/{logId} {
+      allow get, list, create, delete: if isAdmin();
+      allow update: if false;
+    }
+
+    // ---------------------------------------------------------
+    // /admin_audit_logs/{logId} — immutable administrative audit trail
+    // ---------------------------------------------------------
+    match /admin_audit_logs/{logId} {
+      allow get, list, create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    // ---------------------------------------------------------
+    // /users/{userId} — user profiles (plan/role/suspended/credits locked to clients)
     // ---------------------------------------------------------
     match /users/{userId} {
       allow get: if isOwner(userId) || isAdmin();
       allow list: if isAdmin();
 
-      allow create: if isOwner(userId)
+      allow create: if (
+        isOwner(userId)
         && isValidId(userId)
         && request.resource.data.keys().hasAll([
           'uid', 'email', 'displayName', 'photoURL', 'role', 'plan', 'planStatus', 'createdAt', 'updatedAt'
         ])
         && request.resource.data.keys().hasOnly([
-          'uid', 'email', 'displayName', 'photoURL', 'role', 'plan', 'planStatus', 'createdAt', 'updatedAt'
+          'uid', 'email', 'displayName', 'photoURL', 'role', 'plan', 'planStatus', 'lastLoginAt', 'createdAt', 'updatedAt'
         ])
         && request.resource.data.uid == userId
         && request.resource.data.email is string && request.resource.data.email.size() <= 254
         && request.resource.data.displayName is string && request.resource.data.displayName.size() <= 120
         && request.resource.data.photoURL is string && request.resource.data.photoURL.size() <= 500
         && request.resource.data.role == 'user'
-        && request.resource.data.plan == 'free'
-        && request.resource.data.planStatus == 'active'
+        && request.resource.data.plan in ['trial', 'free']
+        && request.resource.data.planStatus in ['trial_access', 'active']
         && request.resource.data.createdAt == request.time
-        && request.resource.data.updatedAt == request.time;
+        && request.resource.data.updatedAt == request.time
+      ) || (
+        isAdmin()
+        && isValidId(userId)
+        && (!('uid' in request.resource.data) || request.resource.data.uid == userId)
+        && (!('plan' in request.resource.data) || isValidPlan(request.resource.data.plan))
+        && (!('planStatus' in request.resource.data) || isValidPlanStatus(request.resource.data.planStatus))
+        && (!('role' in request.resource.data) || request.resource.data.role in ['user', 'admin'])
+      );
 
       allow update: if (
-        // Owner can only update safe profile display fields (never plan/role/status/expiration)
+        // Owner can only update safe profile display & lastLoginAt fields
         isOwner(userId)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'email', 'displayName', 'photoURL', 'updatedAt'
+          'email', 'displayName', 'photoURL', 'lastLoginAt', 'updatedAt'
         ])
         && request.resource.data.uid == resource.data.uid
         && request.resource.data.role == resource.data.role
@@ -127,17 +222,15 @@ service cloud.firestore {
         && request.resource.data.photoURL is string && request.resource.data.photoURL.size() <= 500
         && request.resource.data.updatedAt == request.time
       ) || (
-        // Admin can update plan entitlements & roles
+        // Admin can update plan entitlements, roles, credits, suspension & revocation
         isAdmin()
-        && isValidPlan(request.resource.data.plan)
-        && isValidPlanStatus(request.resource.data.planStatus)
-        && request.resource.data.role in ['user', 'admin']
-        && request.resource.data.uid == resource.data.uid
-        && request.resource.data.createdAt == resource.data.createdAt
-        && request.resource.data.updatedAt == request.time
+        && (!('plan' in request.resource.data) || isValidPlan(request.resource.data.plan))
+        && (!('planStatus' in request.resource.data) || isValidPlanStatus(request.resource.data.planStatus))
+        && (!('role' in request.resource.data) || request.resource.data.role in ['user', 'admin'])
+        && (!('uid' in resource.data) || request.resource.data.uid == resource.data.uid)
       );
 
-      allow delete: if isAdmin();
+      allow delete: if isAdmin() && userId != 'XxZH7gzOcgQSuIOkm7cV2hLBwuj1';
 
       // -------------------------------------------------------
       // /users/{userId}/projects/{projectId} — owner-isolated cloned pages
@@ -157,13 +250,14 @@ service cloud.firestore {
             'id', 'ownerId', 'mode', 'renderMode', 'sourceUrl', 'finalUrl', 'domain', 'title', 'pageType',
             'checkoutCount', 'buttonsCount', 'imagesCount', 'videosCount',
             'htmlChunkCount', 'htmlByteLength', 'hasLocalOnlyData', 'warnings',
-            'createdAt', 'updatedAt'
+            'status', 'publishedUrl', 'subdomain', 'createdAt', 'updatedAt'
           ])
           && isValidProject(request.resource.data, userId, projectId)
           && request.resource.data.createdAt == request.time
           && request.resource.data.updatedAt == request.time;
 
-        allow update: if isOwner(userId)
+        allow update: if (
+          isOwner(userId)
           && isValidId(projectId)
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'mode', 'renderMode', 'sourceUrl', 'finalUrl', 'domain', 'title', 'pageType',
@@ -175,13 +269,16 @@ service cloud.firestore {
           && request.resource.data.ownerId == resource.data.ownerId
           && request.resource.data.id == resource.data.id
           && request.resource.data.createdAt == resource.data.createdAt
-          && request.resource.data.updatedAt == request.time;
+          && request.resource.data.updatedAt == request.time
+        ) || (
+          isAdmin()
+          && (!('status' in request.resource.data) || request.resource.data.status in ['active', 'published', 'suspended', 'unpublished'])
+        );
 
         allow delete: if isOwner(userId) || isAdmin();
 
         // -----------------------------------------------------
         // /users/{userId}/projects/{projectId}/content/{chunkId}
-        // Chunked HTML & template payload gated by parent project ownership
         // -----------------------------------------------------
         match /content/{chunkId} {
           allow get, list: if isOwner(userId) || isAdmin();
@@ -201,6 +298,11 @@ service cloud.firestore {
           allow delete: if isOwner(userId) || isAdmin();
         }
       }
+    }
+
+    // Collection-group read for admin project management
+    match /{path=**}/projects/{projectId} {
+      allow list, get: if isAdmin();
     }
 
     // ---------------------------------------------------------

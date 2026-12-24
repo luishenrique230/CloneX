@@ -1,141 +1,220 @@
-export type PlanId = 'free' | 'starter' | 'pro' | 'agency';
+export type PaidPlanId = 'standard' | 'pro' | 'enterprise';
 
-export type PlanStatus = 'active' | 'trialing' | 'past_due' | 'canceled';
+export type PlanId = 'trial' | PaidPlanId;
+
+export type PlanStatus = 'trial_access' | 'active' | 'trialing' | 'past_due' | 'canceled';
 
 export type PlanFeatureKey =
-  | 'cloudSync'
+  | 'cloning'
+  | 'visualEditor'
+  | 'checkoutLinks'
+  | 'htmlExport'
   | 'zipExport'
+  | 'cloudSync'
   | 'customCode'
+  | 'aiPageCreation'
+  | 'sitePublishing'
+  | 'subdomains'
   | 'priorityRender'
   | 'whiteLabelExport'
+  | 'prioritySupport'
+  | 'exclusiveSupport'
   | 'teamAccess';
 
 export interface PlanPermissions {
-  maxProjects: number; // -1 means unlimited
-  maxClonesPerDay: number; // -1 means unlimited
+  maxProjects: number; // -1 = unlimited / custom
+  maxPublishedSites: number; // -1 = unlimited / custom
+  maxClonesPerDay: number; // -1 = unlimited
+  aiCreditsLimit: number; // -1 = custom / unlimited (independent from project limit)
+  storageLimitMB: number; // -1 = custom / unlimited
   maxTeamMembers: number;
+  allowCloning: boolean;
+  allowVisualEditor: boolean;
+  allowCheckoutLinks: boolean;
+  allowHtmlExport: boolean;
   allowCloudSync: boolean;
   allowZipExport: boolean;
   allowCustomCode: boolean;
+  allowAiPageCreation: boolean;
+  allowSitePublishing: boolean;
+  allowSubdomains: boolean;
   allowPriorityRender: boolean;
   allowWhiteLabelExport: boolean;
+  allowPrioritySupport: boolean;
+  allowExclusiveSupport: boolean;
   allowTeamAccess: boolean;
 }
 
 export interface PlanDefinition {
-  id: PlanId;
+  id: PaidPlanId;
   name: string;
   tagline: string;
   priceMonthlyBRL: number;
+  contactOnly?: boolean;
+  ctaLabel?: string;
+  badgeLabel?: string;
   highlighted?: boolean;
+  active: boolean;
   permissions: PlanPermissions;
   highlights: string[];
 }
 
-export const PLAN_ORDER: PlanId[] = ['free', 'starter', 'pro', 'agency'];
+export const PLAN_ORDER: PaidPlanId[] = ['standard', 'pro', 'enterprise'];
 
-export const PLANS: Record<PlanId, PlanDefinition> = {
-  free: {
-    id: 'free',
-    name: 'Gratuito',
-    tagline: 'Para testar e publicar suas primeiras páginas.',
-    priceMonthlyBRL: 0,
+export const TRIAL_ACCESS_LABEL = 'Acesso de teste';
+
+export const PLANS: Record<PaidPlanId, PlanDefinition> = {
+  standard: {
+    id: 'standard',
+    name: 'Standard',
+    tagline: 'Essencial para clonar, editar e exportar suas páginas de venda.',
+    priceMonthlyBRL: 49.9,
+    contactOnly: false,
+    ctaLabel: 'Assinar Standard',
+    highlighted: false,
+    active: false, // Deactivated while platform is in testing mode
     permissions: {
       maxProjects: 5,
-      maxClonesPerDay: 10,
+      maxPublishedSites: 0,
+      maxClonesPerDay: 25,
+      aiCreditsLimit: 0,
+      storageLimitMB: 100,
       maxTeamMembers: 1,
+      allowCloning: true,
+      allowVisualEditor: true,
+      allowCheckoutLinks: true,
+      allowHtmlExport: true,
       allowCloudSync: true,
       allowZipExport: true,
       allowCustomCode: true,
+      allowAiPageCreation: false,
+      allowSitePublishing: false,
+      allowSubdomains: false,
       allowPriorityRender: false,
       allowWhiteLabelExport: false,
+      allowPrioritySupport: false,
+      allowExclusiveSupport: false,
       allowTeamAccess: false,
     },
     highlights: [
-      'Até 5 projetos salvos na nuvem',
-      'Até 10 clonagens por dia',
-      'Editor visual completo (textos, imagens, vídeos e FAQ)',
-      'Exportação HTML e ZIP',
-    ],
-  },
-  starter: {
-    id: 'starter',
-    name: 'Starter',
-    tagline: 'Para quem está escalando campanhas e ofertas.',
-    priceMonthlyBRL: 47,
-    permissions: {
-      maxProjects: 25,
-      maxClonesPerDay: 60,
-      maxTeamMembers: 1,
-      allowCloudSync: true,
-      allowZipExport: true,
-      allowCustomCode: true,
-      allowPriorityRender: true,
-      allowWhiteLabelExport: false,
-      allowTeamAccess: false,
-    },
-    highlights: [
-      'Até 25 projetos salvos na nuvem',
-      'Até 60 clonagens por dia',
-      'Renderização avançada (JS) prioritária',
-      'Exportação HTML e ZIP ilimitada',
+      'Até 5 projetos',
+      'Clonar páginas',
+      'Edição visual de páginas',
+      'Configuração de links de checkout',
+      'Exportação de arquivos HTML',
+      'Suporte padrão',
     ],
   },
   pro: {
     id: 'pro',
     name: 'Pro',
-    tagline: 'Para operações digitais com alto volume.',
-    priceMonthlyBRL: 97,
+    tagline: 'Ideal para escalar operações com criação por IA e publicação integrada.',
+    priceMonthlyBRL: 99.9,
+    contactOnly: false,
+    ctaLabel: 'Assinar Pro',
+    badgeLabel: 'Recomendado',
     highlighted: true,
+    active: false, // Deactivated while platform is in testing mode
     permissions: {
-      maxProjects: 150,
-      maxClonesPerDay: 300,
+      maxProjects: 15,
+      maxPublishedSites: 15,
+      maxClonesPerDay: 150,
+      aiCreditsLimit: 500,
+      storageLimitMB: 500,
       maxTeamMembers: 3,
+      allowCloning: true,
+      allowVisualEditor: true,
+      allowCheckoutLinks: true,
+      allowHtmlExport: true,
       allowCloudSync: true,
       allowZipExport: true,
       allowCustomCode: true,
+      allowAiPageCreation: true,
+      allowSitePublishing: true,
+      allowSubdomains: true,
       allowPriorityRender: true,
       allowWhiteLabelExport: true,
+      allowPrioritySupport: true,
+      allowExclusiveSupport: false,
       allowTeamAccess: true,
     },
     highlights: [
-      'Até 150 projetos salvos na nuvem',
-      'Até 300 clonagens por dia',
-      'Exportação white-label limpa',
-      'Até 3 membros de equipe',
+      'Todas as funcionalidades do Standard',
+      'Até 15 projetos',
+      'Criação de páginas do zero com IA',
+      'Publicação de sites na plataforma',
+      '500 Créditos de IA/mês (criação de página)',
+      'Subdomínios inclusos',
+      'Suporte prioritário',
     ],
   },
-  agency: {
-    id: 'agency',
-    name: 'Agência',
-    tagline: 'Sem limites de projetos para times e agências.',
-    priceMonthlyBRL: 247,
+  enterprise: {
+    id: 'enterprise',
+    name: 'Enterprise',
+    tagline: 'Recursos sob medida com créditos e limites negociados diretamente.',
+    priceMonthlyBRL: 0,
+    contactOnly: true,
+    ctaLabel: 'Entrar em contato',
+    highlighted: false,
+    active: false, // Deactivated while platform is in testing mode
     permissions: {
-      maxProjects: -1,
-      maxClonesPerDay: 1000,
+      maxProjects: 15,
+      maxPublishedSites: -1,
+      maxClonesPerDay: -1,
+      aiCreditsLimit: -1,
+      storageLimitMB: -1,
       maxTeamMembers: 10,
+      allowCloning: true,
+      allowVisualEditor: true,
+      allowCheckoutLinks: true,
+      allowHtmlExport: true,
       allowCloudSync: true,
       allowZipExport: true,
       allowCustomCode: true,
+      allowAiPageCreation: true,
+      allowSitePublishing: true,
+      allowSubdomains: true,
       allowPriorityRender: true,
       allowWhiteLabelExport: true,
+      allowPrioritySupport: true,
+      allowExclusiveSupport: true,
       allowTeamAccess: true,
     },
     highlights: [
-      'Projetos ilimitados na nuvem',
-      'Até 1.000 clonagens por dia',
-      'Exportação white-label e prioridade máxima',
-      'Até 10 membros de equipe',
+      'Todas as funcionalidades do Pro',
+      'Limite de 15 projetos (personalizável)',
+      'Quantidade personalizada de créditos de IA',
+      'Limites personalizados de armazenamento e publicação',
+      'Atendimento exclusivo',
+      'Preço negociado diretamente com o administrador',
     ],
   },
 };
 
+export function isPaidPlanId(value: unknown): value is PaidPlanId {
+  return value === 'standard' || value === 'pro' || value === 'enterprise';
+}
+
 export function isValidPlanId(value: unknown): value is PlanId {
-  return value === 'free' || value === 'starter' || value === 'pro' || value === 'agency';
+  return value === 'trial' || isPaidPlanId(value);
+}
+
+/**
+ * Safely normalizes legacy plan identifiers saved previously in Firestore
+ * (`free` -> `trial`, `starter` -> `standard`, `agency` -> `enterprise`).
+ */
+export function normalizePlanId(raw: unknown): PlanId {
+  if (typeof raw !== 'string') return 'trial';
+  const v = raw.trim().toLowerCase();
+  if (v === 'standard' || v === 'pro' || v === 'enterprise') return v;
+  if (v === 'starter') return 'standard';
+  if (v === 'agency' || v === 'premium') return 'enterprise';
+  return 'trial';
 }
 
 export function isValidPlanStatus(value: unknown): value is PlanStatus {
   return (
+    value === 'trial_access' ||
     value === 'active' ||
     value === 'trialing' ||
     value === 'past_due' ||
@@ -144,49 +223,84 @@ export function isValidPlanStatus(value: unknown): value is PlanStatus {
 }
 
 /**
- * Resolves the effective plan for a user, automatically downgrading
- * expired or canceled paid subscriptions back to the free plan.
+ * Resolves the effective plan for a user.
+ * When a user has no paid subscription (or it is expired/canceled), they are
+ * classified as `trial` ("Acesso de teste") — never as a permanent free plan or paying subscriber.
  */
 export function resolveEffectivePlan(
   rawPlan: unknown,
   rawStatus: unknown,
   expiresAtMs?: number | null,
 ): { plan: PlanId; status: PlanStatus; expired: boolean } {
-  const plan: PlanId = isValidPlanId(rawPlan) ? rawPlan : 'free';
-  const status: PlanStatus = isValidPlanStatus(rawStatus) ? rawStatus : 'active';
+  const plan = normalizePlanId(rawPlan);
+  const status: PlanStatus = isValidPlanStatus(rawStatus) ? rawStatus : 'trial_access';
 
-  if (plan === 'free') {
-    return { plan: 'free', status: 'active', expired: false };
+  if (plan === 'trial') {
+    return { plan: 'trial', status: 'trial_access', expired: false };
   }
 
   const now = Date.now();
-  const isExpired = typeof expiresAtMs === 'number' && Number.isFinite(expiresAtMs) && expiresAtMs < now;
+  const isExpired =
+    typeof expiresAtMs === 'number' && Number.isFinite(expiresAtMs) && expiresAtMs < now;
   const isInactive = status === 'canceled' || status === 'past_due';
 
   if (isExpired || isInactive) {
-    return { plan: 'free', status, expired: true };
+    return { plan: 'trial', status: status === 'canceled' ? 'canceled' : 'past_due', expired: true };
   }
 
-  return { plan, status, expired: false };
+  return { plan, status: status === 'trial_access' ? 'active' : status, expired: false };
 }
 
-export function getPlanDefinition(plan: PlanId): PlanDefinition {
-  return PLANS[plan] || PLANS.free;
+export function getPlanDisplayName(plan: PlanId | string): string {
+  const norm = normalizePlanId(plan);
+  if (norm === 'trial') return TRIAL_ACCESS_LABEL;
+  return PLANS[norm].name;
 }
 
-export function hasPlanFeature(plan: PlanId, feature: PlanFeatureKey): boolean {
-  const perms = getPlanDefinition(plan).permissions;
+export function getPlanDefinition(plan: PlanId): PlanDefinition | null {
+  if (plan === 'trial') return null;
+  return PLANS[plan] || null;
+}
+
+export function hasPlanFeature(
+  plan: PlanId,
+  feature: PlanFeatureKey,
+  subscriptionsEnabled = false,
+): boolean {
+  // While subscription enforcement is disabled (testing mode), keep features unlocked
+  if (!subscriptionsEnabled) return true;
+  const def = getPlanDefinition(plan);
+  if (!def) return false;
+  const perms = def.permissions;
   switch (feature) {
+    case 'cloning':
+      return perms.allowCloning;
+    case 'visualEditor':
+      return perms.allowVisualEditor;
+    case 'checkoutLinks':
+      return perms.allowCheckoutLinks;
+    case 'htmlExport':
+      return perms.allowHtmlExport;
     case 'cloudSync':
       return perms.allowCloudSync;
     case 'zipExport':
       return perms.allowZipExport;
     case 'customCode':
       return perms.allowCustomCode;
+    case 'aiPageCreation':
+      return perms.allowAiPageCreation;
+    case 'sitePublishing':
+      return perms.allowSitePublishing;
+    case 'subdomains':
+      return perms.allowSubdomains;
     case 'priorityRender':
       return perms.allowPriorityRender;
     case 'whiteLabelExport':
       return perms.allowWhiteLabelExport;
+    case 'prioritySupport':
+      return perms.allowPrioritySupport;
+    case 'exclusiveSupport':
+      return perms.allowExclusiveSupport;
     case 'teamAccess':
       return perms.allowTeamAccess;
     default:
@@ -194,18 +308,28 @@ export function hasPlanFeature(plan: PlanId, feature: PlanFeatureKey): boolean {
   }
 }
 
-export function getRequiredPlanForFeature(feature: PlanFeatureKey): PlanId {
+export function getRequiredPlanForFeature(feature: PlanFeatureKey): PaidPlanId {
   for (const planId of PLAN_ORDER) {
-    if (hasPlanFeature(planId, feature)) return planId;
+    if (hasPlanFeature(planId, feature, true)) return planId;
   }
-  return 'agency';
+  return 'enterprise';
 }
 
 export function canCreateMoreProjects(
   plan: PlanId,
   currentProjectCount: number,
-): { allowed: boolean; maxProjects: number; requiredPlan?: PlanId } {
-  const maxProjects = getPlanDefinition(plan).permissions.maxProjects;
+  subscriptionsEnabled = false,
+  customMaxProjects?: number | null,
+): { allowed: boolean; maxProjects: number; requiredPlan?: PaidPlanId } {
+  if (!subscriptionsEnabled) {
+    return { allowed: true, maxProjects: -1 };
+  }
+  const baseDef = getPlanDefinition(plan);
+  const maxProjects =
+    typeof customMaxProjects === 'number' && Number.isFinite(customMaxProjects)
+      ? customMaxProjects
+      : (baseDef?.permissions.maxProjects ?? 0);
+
   if (maxProjects === -1 || currentProjectCount < maxProjects) {
     return { allowed: true, maxProjects };
   }
@@ -216,15 +340,22 @@ export function canCreateMoreProjects(
   return {
     allowed: false,
     maxProjects,
-    requiredPlan: nextPlan || 'agency',
+    requiredPlan: nextPlan || 'enterprise',
   };
 }
 
-export function formatPlanPrice(priceMonthlyBRL: number): string {
-  if (priceMonthlyBRL <= 0) return 'Grátis';
-  return `R$ ${priceMonthlyBRL}/mês`;
+export function formatPlanPrice(priceMonthlyBRL: number, contactOnly = false): string {
+  if (contactOnly) return 'Sob consulta';
+  if (!Number.isFinite(priceMonthlyBRL) || priceMonthlyBRL <= 0) return 'Sob consulta';
+  return `${priceMonthlyBRL.toLocaleString('pt-BR', {
+    style: 'currency',
+    currency: 'BRL',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}/mês`;
 }
 
-export function formatPlanLimit(value: number): string {
-  return value === -1 ? 'Ilimitado' : String(value);
+export function formatPlanLimit(value: number, suffix = ''): string {
+  if (value === -1) return 'Personalizado';
+  return suffix ? `${value} ${suffix}` : String(value);
 }

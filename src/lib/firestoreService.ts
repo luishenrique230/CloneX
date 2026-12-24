@@ -21,6 +21,7 @@ import {
   resolveEffectivePlan,
 } from '../shared/plans';
 import { auth, db } from './firebase';
+import { PRIMARY_ADMIN_EMAIL, PRIMARY_ADMIN_UID } from '../shared/admin';
 
 export enum OperationType {
   CREATE = 'create',
@@ -132,16 +133,45 @@ export interface UserProfileRecord {
   displayName: string;
   photoURL: string;
   role: 'user' | 'admin';
+  isAdmin?: boolean;
+  suspended?: boolean;
+  aiCredits?: number;
   plan: PlanId;
   planStatus: PlanStatus;
   planExpiresAtMs: number | null;
+  customMaxProjects?: number | null;
 }
+
+const inFlightProfileLoads = new Map<string, Promise<UserProfileRecord>>();
 
 /**
  * Ensures the user's profile document exists in `/users/{uid}` without ever
  * escalating privileged fields (`role`, `plan`, `planStatus`, `planExpiresAt`).
+ * Deduplicates concurrent calls per UID (e.g. `onAuthStateChanged` + `signUpWithEmail`).
  */
 export async function ensureUserProfile(
+  user: User,
+  overrideDisplayName?: string,
+): Promise<UserProfileRecord> {
+  const existing = inFlightProfileLoads.get(user.uid);
+  if (existing) {
+    const result = await existing;
+    const cleanOverride = overrideDisplayName?.trim();
+    if (cleanOverride && result.displayName !== clampStr(cleanOverride, MAX_DISPLAY_NAME)) {
+      await updateUserDisplayName(user, cleanOverride).catch(() => {});
+      return { ...result, displayName: clampStr(cleanOverride, MAX_DISPLAY_NAME) };
+    }
+    return result;
+  }
+
+  const promise = ensureUserProfileInternal(user, overrideDisplayName).finally(() => {
+    inFlightProfileLoads.delete(user.uid);
+  });
+  inFlightProfileLoads.set(user.uid, promise);
+  return promise;
+}
+
+async function ensureUserProfileInternal(
   user: User,
   overrideDisplayName?: string,
 ): Promise<UserProfileRecord> {
@@ -155,6 +185,12 @@ export async function ensureUserProfile(
   const safePhoto = clampStr(user.photoURL || '', MAX_PHOTO_URL);
 
   try {
+    const tokenResult = await user.getIdTokenResult().catch(() => null);
+    const hasClaimAdmin = tokenResult?.claims?.admin === true;
+    const isPrimary =
+      user.uid === PRIMARY_ADMIN_UID ||
+      (user.email === PRIMARY_ADMIN_EMAIL && user.emailVerified);
+
     const snap = await getDoc(ref);
     if (!snap.exists()) {
       await setDoc(ref, {
@@ -163,8 +199,9 @@ export async function ensureUserProfile(
         displayName: safeDisplayName,
         photoURL: safePhoto,
         role: 'user',
-        plan: 'free',
-        planStatus: 'active',
+        plan: 'trial',
+        planStatus: 'trial_access',
+        lastLoginAt: serverTimestamp(),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -173,15 +210,21 @@ export async function ensureUserProfile(
         email: safeEmail,
         displayName: safeDisplayName,
         photoURL: safePhoto,
-        role: 'user',
-        plan: 'free',
-        planStatus: 'active',
+        role: isPrimary || hasClaimAdmin ? 'admin' : 'user',
+        isAdmin: isPrimary || hasClaimAdmin,
+        suspended: false,
+        aiCredits: 0,
+        plan: 'trial',
+        planStatus: 'trial_access',
         planExpiresAtMs: null,
+        customMaxProjects: null,
       };
     }
 
     const data = snap.data() as Record<string, unknown>;
-    const updates: Record<string, unknown> = {};
+    const updates: Record<string, unknown> = {
+      lastLoginAt: serverTimestamp(),
+    };
     if (safeEmail && data.email !== safeEmail) updates.email = safeEmail;
     if (overrideDisplayName?.trim() && data.displayName !== safeDisplayName) {
       updates.displayName = safeDisplayName;
@@ -190,15 +233,22 @@ export async function ensureUserProfile(
     }
     if (safePhoto && !data.photoURL) updates.photoURL = safePhoto;
 
-    if (Object.keys(updates).length > 0) {
-      updates.updatedAt = serverTimestamp();
-      await updateDoc(ref, updates);
-    }
+    updates.updatedAt = serverTimestamp();
+    await updateDoc(ref, updates).catch(() => {
+      // Non-fatal if older rules don't list lastLoginAt yet
+      const fallbackUpdates = { ...updates };
+      delete fallbackUpdates.lastLoginAt;
+      if (Object.keys(fallbackUpdates).length > 1) {
+        return updateDoc(ref, fallbackUpdates).catch(() => {});
+      }
+      return undefined;
+    });
 
     // Check authoritative subscription record if present
     let subPlan = data.plan;
     let subStatus = data.planStatus;
     let subExpiresAtMs = toTimestampMs(data.planExpiresAt);
+    let customMaxProjects: number | null = null;
 
     try {
       const subSnap = await getDoc(doc(db, 'subscriptions', user.uid));
@@ -209,21 +259,42 @@ export async function ensureUserProfile(
         if (sData.currentPeriodEnd !== undefined) {
           subExpiresAtMs = toTimestampMs(sData.currentPeriodEnd);
         }
+        if (typeof sData.customLimits === 'object' && sData.customLimits !== null) {
+          const cl = sData.customLimits as Record<string, unknown>;
+          if (typeof cl.maxProjects === 'number' && Number.isFinite(cl.maxProjects)) {
+            customMaxProjects = cl.maxProjects;
+          }
+        }
       }
     } catch {
       // Subscriptions doc is optional until billing/admin creates it
     }
 
+    let inAdminsCollection = false;
+    if (!isPrimary && !hasClaimAdmin) {
+      try {
+        const admSnap = await getDoc(doc(db, 'admins', user.uid));
+        inAdminsCollection = admSnap.exists();
+      } catch {
+        inAdminsCollection = false;
+      }
+    }
+
+    const isAdmin = isPrimary || hasClaimAdmin || inAdminsCollection || data.role === 'admin';
     const resolved = resolveEffectivePlan(subPlan, subStatus, subExpiresAtMs);
     return {
       uid: user.uid,
       email: typeof data.email === 'string' ? data.email : safeEmail,
       displayName: typeof data.displayName === 'string' ? data.displayName : safeDisplayName,
       photoURL: typeof data.photoURL === 'string' ? data.photoURL : safePhoto,
-      role: data.role === 'admin' ? 'admin' : 'user',
+      role: isAdmin ? 'admin' : 'user',
+      isAdmin,
+      suspended: Boolean(data.suspended),
+      aiCredits: typeof data.aiCredits === 'number' ? data.aiCredits : 0,
       plan: resolved.plan,
       planStatus: resolved.status,
       planExpiresAtMs: subExpiresAtMs,
+      customMaxProjects,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);

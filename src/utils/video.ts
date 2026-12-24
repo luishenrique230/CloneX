@@ -289,6 +289,30 @@ export function getVideoProviderLabel(provider?: string): string {
   }
 }
 
+export function inferVideoFromThumbUrl(thumbUrl?: string): ParsedVideoUrl | null {
+  const input = (thumbUrl || '').trim();
+  if (!input || !/^https?:\/\//i.test(input)) return null;
+  const ytThumb = input.match(
+    /(?:i\d*\.ytimg\.com|img\.youtube\.com)\/vi(?:_webp)?\/([A-Za-z0-9_-]{11})(?:\/|\?|$)/i,
+  );
+  if (ytThumb && ytThumb[1]) {
+    return parseVideoUrl(`https://www.youtube.com/watch?v=${ytThumb[1]}`);
+  }
+  const vmThumb = input.match(/vumbnail\.com\/(\d{6,12})/i);
+  if (vmThumb && vmThumb[1]) {
+    return parseVideoUrl(`https://vimeo.com/${vmThumb[1]}`);
+  }
+  const dmThumb = input.match(/dailymotion\.com\/thumbnail\/video\/([A-Za-z0-9]+)/i);
+  if (dmThumb && dmThumb[1]) {
+    return parseVideoUrl(`https://www.dailymotion.com/video/${dmThumb[1]}`);
+  }
+  const vtThumb = input.match(/images\.converteai\.net\/([a-f0-9-]+)\/players\/([a-f0-9-]+)\/thumbnail/i);
+  if (vtThumb && vtThumb[1] && vtThumb[2]) {
+    return parseVideoUrl(`https://scripts.converteai.net/${vtThumb[1]}/players/${vtThumb[2]}/embed.html`);
+  }
+  return null;
+}
+
 export function getIframeHtmlExtract(rawInput: string): string | null {
   const trimmed = (rawInput || '').trim();
   if (!trimmed) return null;

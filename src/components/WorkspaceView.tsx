@@ -1,7 +1,8 @@
-import { FormEvent, useMemo, useState } from 'react';
+import { FormEvent, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowUpRight,
+  CheckCircle2,
   Download,
   ExternalLink,
   FolderOpen,
@@ -11,25 +12,32 @@ import {
   LogOut,
   Menu,
   Search,
+  Send,
+  Shield,
   Trash2,
   X,
 } from 'lucide-react';
+import { collection, getDocs, limit, query, where } from 'firebase/firestore';
 import { ClonedPage, PAGE_TYPE_LABELS, PageType, WorkspaceSection } from '../types';
 import { formatRelativeDate } from '../utils/url';
 import { downloadZipPackage } from '../utils/htmlExporter';
 import { BrandLogo } from './BrandLogo';
 import { UserProfileRecord } from '../lib/firestoreService';
-import { getPlanDefinition } from '../shared/plans';
+import { getPlanDisplayName, TRIAL_ACCESS_LABEL } from '../shared/plans';
+import { useAuth } from '../contexts/AuthContext';
+import { db } from '../lib/firebase';
 
 interface WorkspaceViewProps {
   pages: ClonedPage[];
   activeSection: WorkspaceSection;
   profile: UserProfileRecord | null;
   userEmail: string;
+  subscriptionsEnabled?: boolean;
   legacyLocalCount?: number;
   importingLegacy?: boolean;
   onImportLegacyPages?: () => Promise<void>;
   onOpenAccount: () => void;
+  onOpenAdmin?: () => void;
   onSignOut: () => void;
   onSectionChange: (section: WorkspaceSection) => void;
   onClonePage: (url: string, pageType: PageType) => Promise<{ ok: boolean; error?: string }>;
@@ -44,10 +52,12 @@ export function WorkspaceView({
   activeSection,
   profile,
   userEmail,
+  subscriptionsEnabled = false,
   legacyLocalCount = 0,
   importingLegacy = false,
   onImportLegacyPages,
   onOpenAccount,
+  onOpenAdmin,
   onSignOut,
   onSectionChange,
   onClonePage,
@@ -56,6 +66,7 @@ export function WorkspaceView({
   onDeletePage,
   onExit,
 }: WorkspaceViewProps) {
+  const { user, getIdToken } = useAuth();
   const [urlInput, setUrlInput] = useState('');
   const [pageType, setPageType] = useState<PageType>('sales');
   const [searchQuery, setSearchQuery] = useState('');
@@ -63,6 +74,142 @@ export function WorkspaceView({
   const [isCloning, setIsCloning] = useState(false);
   const [cloneError, setCloneError] = useState('');
   const [sidebarOpen, setSidebarOpen] = useState(false);
+
+  const [announcements, setAnnouncements] = useState<
+    Array<{ id: string; title: string; message: string; severity: string }>
+  >([]);
+  const [myTickets, setMyTickets] = useState<
+    Array<{
+      id: string;
+      subject: string;
+      status: string;
+      updatedAt: string;
+      messages: Array<{ id: string; senderRole: string; text: string; createdAt: string }>;
+    }>
+  >([]);
+  const [ticketSubject, setTicketSubject] = useState('');
+  const [ticketMessage, setTicketMessage] = useState('');
+  const [ticketSubmitting, setTicketSubmitting] = useState(false);
+  const [ticketFeedback, setTicketFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+    void (async () => {
+      const token = await getIdToken();
+      if (!token || cancelled) return;
+      try {
+        const res = await fetch('/api/notifications', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok && !cancelled) {
+          const body = (await res.json()) as {
+            announcements?: Array<{ id: string; title: string; message: string; severity: string }>;
+          };
+          setAnnouncements(body.announcements || []);
+        }
+      } catch {
+        // Optional announcements
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, getIdToken]);
+
+  useEffect(() => {
+    if (!user || activeSection !== 'support') return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const token = await getIdToken();
+        if (token) {
+          const res = await fetch('/api/support/tickets', {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (res.ok) {
+            const body = (await res.json()) as {
+              tickets?: typeof myTickets;
+              useClientSdk?: boolean;
+            };
+            if (!body.useClientSdk && Array.isArray(body.tickets)) {
+              if (!cancelled) setMyTickets(body.tickets);
+              return;
+            }
+          }
+        }
+        const snap = await getDocs(
+          query(collection(db, 'support_tickets'), where('userId', '==', user.uid), limit(30)),
+        );
+        if (cancelled) return;
+        const rows = snap.docs
+          .map((d) => {
+            const x = d.data() as Record<string, unknown>;
+            const upd = x.updatedAt as { toDate?: () => Date } | string | undefined;
+            const updIso =
+              typeof upd === 'string'
+                ? upd
+                : upd && typeof upd.toDate === 'function'
+                  ? upd.toDate().toISOString()
+                  : new Date().toISOString();
+            return {
+              id: d.id,
+              subject: String(x.subject || ''),
+              status: String(x.status || 'open'),
+              updatedAt: updIso,
+              messages: Array.isArray(x.messages)
+                ? (x.messages as Array<{ id: string; senderRole: string; text: string; createdAt: string }>)
+                : [],
+            };
+          })
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        setMyTickets(rows);
+      } catch {
+        // Ignore if rules not yet published
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, activeSection, getIdToken]);
+
+  const handleSubmitTicket = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!ticketSubject.trim() || !ticketMessage.trim()) return;
+    setTicketSubmitting(true);
+    setTicketFeedback(null);
+    try {
+      const token = await getIdToken();
+      if (!token) throw new Error('Sessão expirada.');
+      const res = await fetch('/api/support/tickets', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          subject: ticketSubject.trim(),
+          message: ticketMessage.trim(),
+        }),
+      });
+      const body = (await res.json()) as {
+        ticket?: (typeof myTickets)[number];
+        error?: string;
+      };
+      if (!res.ok || !body.ticket) {
+        setTicketFeedback({ ok: false, text: body.error || 'Não foi possível enviar o chamado.' });
+      } else {
+        setMyTickets((prev) => [body.ticket!, ...prev]);
+        setTicketSubject('');
+        setTicketMessage('');
+        setTicketFeedback({ ok: true, text: 'Chamado enviado! Nossa equipe responderá por aqui.' });
+      }
+    } catch {
+      setTicketFeedback({ ok: false, text: 'Erro ao conectar com o suporte.' });
+    } finally {
+      setTicketSubmitting(false);
+    }
+  };
 
   const filteredPages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -201,7 +348,11 @@ export function WorkspaceView({
               Conta e plano
             </p>
             <span className="text-[10px] font-semibold text-[#0A0A0A]">
-              {getPlanDefinition(profile?.plan || 'free').name}
+              {!profile?.plan || profile.plan === 'trial'
+                ? TRIAL_ACCESS_LABEL
+                : subscriptionsEnabled
+                  ? getPlanDisplayName(profile.plan)
+                  : `${getPlanDisplayName(profile.plan)} · Teste`}
             </span>
           </div>
           <p className="text-xs font-medium text-[#0A0A0A] truncate mt-0.5">
@@ -211,6 +362,19 @@ export function WorkspaceView({
             <p className="text-[11px] text-[#737373] truncate">{userEmail}</p>
           )}
         </button>
+        {profile?.isAdmin && onOpenAdmin && (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenAdmin();
+              setSidebarOpen(false);
+            }}
+            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold bg-[#0A0A0A] text-white hover:bg-[#262626] transition-colors"
+          >
+            <Shield className="w-3.5 h-3.5" strokeWidth={1.8} />
+            <span>Painel Admin</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={onSignOut}
@@ -644,6 +808,136 @@ export function WorkspaceView({
                     empacota imagens na pasta assets/ quando disponível e gera o index.html pronto
                     para subir em Hostinger, cPanel, Vercel ou Netlify.
                   </p>
+                </div>
+              </div>
+
+              {announcements.length > 0 && (
+                <div className="space-y-2.5">
+                  {announcements.map((a) => (
+                    <div
+                      key={a.id}
+                      className={`p-4 rounded-xl border text-sm space-y-1 ${
+                        a.severity === 'warning'
+                          ? 'bg-amber-50 border-amber-200 text-amber-900'
+                          : a.severity === 'success'
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                            : 'bg-[#FAFAFA] border-[#E5E5E5] text-[#0A0A0A]'
+                      }`}
+                    >
+                      <p className="font-semibold">{a.title}</p>
+                      <p className="text-xs opacity-90">{a.message}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <form
+                  onSubmit={(e) => void handleSubmitTicket(e)}
+                  className="p-6 rounded-xl border border-[#E5E5E5] bg-white space-y-4"
+                >
+                  <div className="space-y-1">
+                    <h2 className="font-display font-bold text-base text-[#0A0A0A]">
+                      Abrir chamado de suporte
+                    </h2>
+                    <p className="text-xs text-[#525252]">
+                      Descreva sua dúvida ou problema e acompanhe a resposta aqui.
+                    </p>
+                  </div>
+
+                  {ticketFeedback && (
+                    <div
+                      className={`p-3 rounded-lg text-xs flex items-center gap-2 border ${
+                        ticketFeedback.ok
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-red-50 border-red-200 text-red-700'
+                      }`}
+                    >
+                      {ticketFeedback.ok ? (
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-4 h-4 shrink-0" />
+                      )}
+                      <span>{ticketFeedback.text}</span>
+                    </div>
+                  )}
+
+                  <label className="block space-y-1 text-xs font-medium text-[#0A0A0A]">
+                    <span>Assunto</span>
+                    <input
+                      type="text"
+                      required
+                      minLength={3}
+                      value={ticketSubject}
+                      onChange={(e) => setTicketSubject(e.target.value)}
+                      placeholder="Ex: Dúvida sobre exportação ZIP"
+                      className="w-full px-3 py-2 rounded-lg text-sm border border-[#E5E5E5] bg-[#FAFAFA]"
+                    />
+                  </label>
+                  <label className="block space-y-1 text-xs font-medium text-[#0A0A0A]">
+                    <span>Mensagem</span>
+                    <textarea
+                      rows={3}
+                      required
+                      minLength={5}
+                      value={ticketMessage}
+                      onChange={(e) => setTicketMessage(e.target.value)}
+                      placeholder="Explique com detalhes o que você precisa..."
+                      className="w-full px-3 py-2 rounded-lg text-sm border border-[#E5E5E5] bg-[#FAFAFA]"
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={ticketSubmitting}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#0A0A0A] text-white text-xs font-semibold hover:bg-[#262626] disabled:opacity-50"
+                  >
+                    {ticketSubmitting ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Send className="w-3.5 h-3.5" />
+                    )}
+                    Enviar chamado
+                  </button>
+                </form>
+
+                <div className="p-6 rounded-xl border border-[#E5E5E5] bg-[#FAFAFA] space-y-3">
+                  <h2 className="font-display font-bold text-base text-[#0A0A0A]">
+                    Meus chamados ({myTickets.length})
+                  </h2>
+                  {myTickets.length === 0 ? (
+                    <p className="text-xs text-[#525252] py-6">
+                      Você ainda não abriu nenhum chamado de suporte.
+                    </p>
+                  ) : (
+                    <div className="space-y-3 max-h-[300px] overflow-y-auto pr-1">
+                      {myTickets.map((t) => (
+                        <div key={t.id} className="p-3.5 rounded-lg bg-white border border-[#E5E5E5] space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="text-xs font-semibold text-[#0A0A0A] truncate">
+                              {t.subject}
+                            </p>
+                            <span className="text-[11px] text-[#525252] shrink-0">
+                              {t.status === 'resolved'
+                                ? 'Resolvido'
+                                : t.status === 'closed'
+                                  ? 'Fechado'
+                                  : t.status === 'in_progress'
+                                    ? 'Em atendimento'
+                                    : 'Aberto'}
+                            </span>
+                          </div>
+                          {t.messages?.slice(-2).map((m) => (
+                            <p key={m.id} className="text-xs text-[#525252]">
+                              <strong className="text-[#0A0A0A]">
+                                {m.senderRole === 'admin' ? 'Suporte: ' : 'Você: '}
+                              </strong>
+                              {m.text}
+                            </p>
+                          ))}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
 

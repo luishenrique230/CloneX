@@ -1,6 +1,6 @@
 import { ExtractedButton, ExtractedImage, ExtractedVideo } from '../types';
 import { classifyCheckoutLink, sanitizeHref, sanitizeImageSrc } from './url';
-import { isSafeHttpUrl, mapElementorAspectRatio, parseVideoUrl } from './video';
+import { inferVideoFromThumbUrl, isSafeHttpUrl, mapElementorAspectRatio, parseVideoUrl } from './video';
 
 function parseDoc(html: string): Document {
   return new DOMParser().parseFromString(html, 'text/html');
@@ -301,7 +301,14 @@ export function extractLiveVideos(html: string): ExtractedVideo[] {
       }
     }
 
-    const parsed = rawUrl || embedUrl ? parseVideoUrl(rawUrl || embedUrl) : null;
+    const inferredFromThumb = !rawUrl && !embedUrl && thumbUrl ? inferVideoFromThumbUrl(thumbUrl) : null;
+    if (inferredFromThumb) {
+      rawUrl = inferredFromThumb.originalUrl;
+      embedUrl = inferredFromThumb.embedUrl;
+      provider = inferredFromThumb.provider;
+    }
+
+    const parsed = rawUrl || embedUrl ? parseVideoUrl(rawUrl || embedUrl) : inferredFromThumb;
     const isExplicitVideoBox = el.hasAttribute('data-cx-video-box') || el.hasAttribute('data-cx-video-embed') || tag === 'video';
     // Ignore non-video iframes (maps, captchas, chat widgets) or generic data attributes unless explicitly tagged
     if (!isExplicitVideoBox) {
@@ -310,9 +317,11 @@ export function extractLiveVideos(html: string): ExtractedVideo[] {
     }
     seen.add(id);
     const widthAttr = parseFloat(el.getAttribute('data-cx-box-width') || '');
+    const effectiveProvider =
+      provider && provider !== 'facade' ? provider : parsed?.provider || (tag === 'video' ? 'direct' : 'facade');
     videos.push({
       id,
-      provider: provider || parsed?.provider || (tag === 'video' ? 'direct' : 'facade'),
+      provider: effectiveProvider,
       url: rawUrl || parsed?.originalUrl || embedUrl,
       embedUrl: embedUrl || parsed?.embedUrl || rawUrl,
       thumbUrl: thumbUrl || parsed?.thumbUrl || undefined,
@@ -954,7 +963,7 @@ export function applyPatchToLiveHtml(html: string, elementId: string, patch: Liv
         node.style.setProperty('position', 'relative', 'important');
       }
     }
-    node.style.setProperty('z-index', '999', 'important');
+    node.style.setProperty('z-index', '20', 'important');
 
     let anc = node.parentElement;
     while (anc && anc !== doc.body && anc !== doc.documentElement) {
@@ -997,12 +1006,12 @@ export function applyPatchToLiveHtml(html: string, elementId: string, patch: Liv
         const iso = (anc.style.getPropertyValue('isolation') || '').toLowerCase();
         const inlineZ = anc.style.getPropertyValue('z-index').trim();
         const zNum = inlineZ && inlineZ !== 'auto' ? parseInt(inlineZ, 10) : NaN;
-        if (iso === 'isolate' || (!Number.isNaN(zNum) && zNum < 60)) {
+        if (iso === 'isolate' || (!Number.isNaN(zNum) && zNum < 10)) {
           saveUnclipPropInDoc(anc, 'isolation');
           saveUnclipPropInDoc(anc, 'z-index');
           anc.setAttribute('data-cx-unclip-layer', 'true');
           anc.style.setProperty('isolation', 'auto', 'important');
-          anc.style.setProperty('z-index', '60', 'important');
+          anc.style.setProperty('z-index', '10', 'important');
         }
       }
       anc = anc.parentElement;
@@ -1487,8 +1496,9 @@ export function cleanLiveHtmlForExport(html: string): string {
     el.classList.add('e-lazyloaded');
   });
 
-  // Strip temporary transparent video click shields so exported page plays natively
+  // Strip temporary transparent video click shields & preview topbar markers so exported page plays natively
   doc.querySelectorAll('[data-cx-video-shield]').forEach((el) => el.remove());
+  doc.querySelectorAll('[data-cx-preview-topbar]').forEach((el) => el.removeAttribute('data-cx-preview-topbar'));
 
   // Add lightweight dependency-free script for Elementor/lazy YouTube, Vimeo, Wistia, PandaVideo & direct MP4 embeds
   const hasVideoEmbeds = Boolean(
@@ -1630,9 +1640,12 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
     body[data-cx-mode="visual"] [data-cx-video-shield="true"][data-cx-shield-hidden="true"] {
       display: none !important;
     }
+    [data-cx-preview-topbar="true"] {
+      z-index: 500 !important;
+    }
     body[data-cx-mode="visual"] [data-cx-video-shield="true"][data-cx-shield-for] {
       position: fixed !important;
-      z-index: 99980 !important;
+      z-index: 30 !important;
       display: flex !important;
       align-items: center !important;
       justify-content: center !important;
@@ -1925,13 +1938,38 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
         for (var d = 0; d < divs.length; d++) {
           var dv = divs[d];
           if (dv.hasAttribute('data-cx-id')) continue;
-          if (dv.closest && dv.closest('a[href], button, [role="button"]')) continue;
+          if (dv.closest && dv.closest('a[href], button, [role="button"], [data-cx-video-box="true"]')) continue;
           if (dv.children && dv.children.length > 0) continue;
           var dTxt = (dv.textContent || '').replace(/\\s+/g, ' ').trim();
-          if (!dTxt || dTxt.length > 10) continue;
-          if (extractEmojis(dTxt).length > 0) {
+          if (!dTxt || dTxt.length > 300) continue;
+          if (dTxt.length <= 10 && extractEmojis(dTxt).length > 0) {
             dv.setAttribute('data-cx-id', 'cx-emo-auto-' + (emoIdx++));
+          } else {
+            dv.setAttribute('data-cx-id', 'cx-txt-div-' + (emoIdx++));
           }
+        }
+
+        // Also ensure any untagged buttons or text spans inside cards/bars are selectable
+        var btnIdx = 1;
+        var rawBtns = document.querySelectorAll('button, [role="button"]');
+        for (var b = 0; b < rawBtns.length; b++) {
+          var rb = rawBtns[b];
+          if (rb.hasAttribute('data-cx-id') || rb.hasAttribute('data-cx-bridge') || rb.hasAttribute('data-cx-video-play')) continue;
+          if (rb.closest && rb.closest('[data-cx-video-box="true"]')) continue;
+          if (rb.closest && rb.closest('a[href]')) continue;
+          rb.setAttribute('data-cx-id', 'cx-btn-auto-' + (btnIdx++));
+        }
+
+        var spIdx = 1;
+        var rawSpans = document.querySelectorAll('span, p, h1, h2, h3, h4, h5, h6, label, li, strong, b');
+        for (var sp = 0; sp < rawSpans.length; sp++) {
+          var rs = rawSpans[sp];
+          if (rs.hasAttribute('data-cx-id')) continue;
+          if (rs.closest && rs.closest('a[href], button, [role="button"], [data-cx-video-box="true"]')) continue;
+          if (rs.querySelector && rs.querySelector('div, p, h1, h2, h3, h4, ul, ol, img, svg, button, a')) continue;
+          var sTxt = (rs.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (!sTxt) continue;
+          rs.setAttribute('data-cx-id', 'cx-txt-auto-' + (spIdx++));
         }
       }
 
@@ -1979,6 +2017,47 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
 
       var knownVideoHostRe = /youtube(?:-nocookie)?\\.com|youtu\\.be|vimeo\\.com|wistia\\.(?:com|net)|dailymotion\\.com|dai\\.ly|loom\\.com|pandavideo\\.com\\.br|converteai\\.net|mediadelivery\\.net|cloudflarestream\\.com|videodelivery\\.net/i;
 
+      function inferVideoFromThumbInBridge(thumbUrl) {
+        var input = String(thumbUrl || '').trim();
+        if (!input || !/^https?:\\/\\//i.test(input)) return null;
+        var ytThumb = input.match(/(?:i\\d*\\.ytimg\\.com|img\\.youtube\\.com)\\/vi(?:_webp)?\\/([A-Za-z0-9_-]{11})(?:\\/|\\?|$)/i);
+        if (ytThumb && ytThumb[1]) {
+          return parseVideoUrlInBridge('https://www.youtube.com/watch?v=' + ytThumb[1]);
+        }
+        var vmThumb = input.match(/vumbnail\\.com\\/(\\d{6,12})/i);
+        if (vmThumb && vmThumb[1]) {
+          return parseVideoUrlInBridge('https://vimeo.com/' + vmThumb[1]);
+        }
+        var dmThumb = input.match(/dailymotion\\.com\\/thumbnail\\/video\\/([A-Za-z0-9]+)/i);
+        if (dmThumb && dmThumb[1]) {
+          return parseVideoUrlInBridge('https://www.dailymotion.com/video/' + dmThumb[1]);
+        }
+        var vtThumb = input.match(/images\\.converteai\\.net\\/([a-f0-9-]+)\\/players\\/([a-f0-9-]+)\\/thumbnail/i);
+        if (vtThumb && vtThumb[1] && vtThumb[2]) {
+          return parseVideoUrlInBridge('https://scripts.converteai.net/' + vtThumb[1] + '/players/' + vtThumb[2] + '/embed.html');
+        }
+        return null;
+      }
+
+      function getStickyTopBarBottom() {
+        var maxBottom = 0;
+        var vw = window.innerWidth || 1000;
+        var candidates = document.querySelectorAll('header, nav, .sticky, .fixed, .offer-topbar, [style*="sticky"], [style*="fixed"], [data-cx-preview-topbar="true"]');
+        for (var i = 0; i < candidates.length; i++) {
+          var el = candidates[i];
+          if (!el || el.hasAttribute('data-cx-bridge') || el.getAttribute('data-cx-video-shield') === 'true') continue;
+          var cs = window.getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0) continue;
+          if (cs.position !== 'sticky' && cs.position !== 'fixed') continue;
+          var r = el.getBoundingClientRect();
+          if (r.top <= 16 && r.bottom > 0 && r.height >= 20 && r.height <= 200 && r.width >= vw * 0.6) {
+            el.setAttribute('data-cx-preview-topbar', 'true');
+            if (r.bottom > maxBottom) maxBottom = r.bottom;
+          }
+        }
+        return Math.round(maxBottom);
+      }
+
       function mapElementorRatioInBridge(raw) {
         if (typeof raw !== 'string') return '';
         var key = raw.trim().replace(/\\s+/g, '');
@@ -2018,12 +2097,14 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
         var cs = window.getComputedStyle(target);
         var br = cs.borderRadius || window.getComputedStyle(el).borderRadius || '0px';
         var visible = r.width >= 16 && r.height >= 16 && r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth;
+        var clipTop = getStickyTopBarBottom();
         return {
           top: Math.round(r.top),
           left: Math.round(r.left),
           width: Math.round(r.width),
           height: Math.round(r.height),
           borderRadius: br,
+          clipTop: clipTop,
           visible: visible
         };
       }
@@ -2119,6 +2200,7 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
             ish.removeAttribute('data-cx-shield-hidden');
           }
         }
+        var topBarBottom = getStickyTopBarBottom();
         var shields = document.querySelectorAll('[data-cx-video-shield="true"][data-cx-shield-for]');
         for (var i = 0; i < shields.length; i++) {
           var sh = shields[i];
@@ -2133,7 +2215,7 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
             continue;
           }
           var r = targetEl.getBoundingClientRect();
-          if (r.width < 10 || r.height < 10 || r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) {
+          if (r.width < 10 || r.height < 10 || r.bottom <= topBarBottom || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) {
             sh.style.setProperty('display', 'none', 'important');
             continue;
           }
@@ -2142,11 +2224,17 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
           } else {
             sh.removeAttribute('data-cx-shield-selected');
           }
+          var clipInset = r.top < topBarBottom ? Math.round(topBarBottom - r.top) : 0;
           sh.style.removeProperty('display');
           sh.style.setProperty('top', Math.round(r.top) + 'px', 'important');
           sh.style.setProperty('left', Math.round(r.left) + 'px', 'important');
           sh.style.setProperty('width', Math.round(r.width) + 'px', 'important');
           sh.style.setProperty('height', Math.round(r.height) + 'px', 'important');
+          if (clipInset > 0) {
+            sh.style.setProperty('clip-path', 'inset(' + clipInset + 'px 0 0 0)', 'important');
+          } else {
+            sh.style.removeProperty('clip-path');
+          }
         }
       }
 
@@ -2197,6 +2285,15 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
         if (/^blob:/i.test((rawUrl || '').trim())) rawUrl = '';
         if (/^blob:/i.test((embedUrl || '').trim())) embedUrl = '';
         var parsed = (rawUrl || embedUrl) ? parseVideoUrlInBridge(rawUrl || embedUrl) : null;
+        if (!parsed && thumb) {
+          var fromThumb = inferVideoFromThumbInBridge(thumb);
+          if (fromThumb) {
+            parsed = fromThumb;
+            rawUrl = fromThumb.originalUrl;
+            embedUrl = fromThumb.embedUrl;
+            provider = fromThumb.provider;
+          }
+        }
         if (!elRatio && parsed && parsed.defaultRatio) elRatio = parsed.defaultRatio;
         if (!elRatio && el.getBoundingClientRect) {
           var br = el.getBoundingClientRect();
@@ -2204,10 +2301,11 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
             elRatio = Math.round(br.width) + ' / ' + Math.round(br.height);
           }
         }
+        var outProvider = (provider && provider !== 'facade') ? provider : (parsed ? parsed.provider : (el.tagName.toLowerCase() === 'video' ? 'direct' : 'facade'));
         return {
           url: rawUrl || (parsed ? parsed.originalUrl : embedUrl),
           embedUrl: embedUrl || (parsed ? parsed.embedUrl : rawUrl),
-          provider: provider || (parsed ? parsed.provider : (el.tagName.toLowerCase() === 'video' ? 'direct' : 'facade')),
+          provider: outProvider,
           thumb: thumb || (parsed ? parsed.thumbUrl : ''),
           ratio: elRatio || '16 / 9'
         };
@@ -2355,21 +2453,44 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
           var svgs = (node.tagName && node.tagName.toLowerCase() === 'svg') ? [node] : (node.querySelectorAll ? node.querySelectorAll('svg') : []);
           for (var si2 = 0; si2 < svgs.length; si2++) {
             var sv = svgs[si2];
-            if (sv.querySelector && sv.querySelector('polygon') && sv.querySelectorAll('path, circle, rect, line').length <= 2) return true;
+            var sLbl = ((sv.getAttribute('aria-label') || '') + ' ' + (typeof sv.className === 'string' ? sv.className : (sv.className && sv.className.baseVal ? sv.className.baseVal : ''))).toLowerCase();
+            if (/(?:^|[\\s_-])(?:play|lucide-play|fa-play)(?:$|[\\s_-])/i.test(sLbl)) return true;
+            var polys = sv.querySelectorAll ? sv.querySelectorAll('polygon') : [];
+            if (polys.length === 1 && sv.querySelectorAll('path, circle, rect, line').length <= 1) {
+              var pts = (polys[0].getAttribute('points') || '').trim().split(/[\\s,]+/).filter(Boolean);
+              if (pts.length === 6) return true;
+            }
             var paths = sv.querySelectorAll ? sv.querySelectorAll('path') : [];
             for (var pi = 0; pi < paths.length; pi++) {
               var dAttr = (paths[pi].getAttribute('d') || '').replace(/\\s+/g, ' ').trim();
-              if (/^M\\s*[\\d.]+\\s*[\\d.]+\\s*[lLvV][\\s\\d.,-]*[zZ]$/.test(dAttr) && /(?:M\\s*[45678]\\s*[2345]\\s*[vlL]|M\\s*5\\s*3\\s*l\\s*14\\s*9|M\\s*8\\s*5\\s*v\\s*14|M\\s*6\\s*4\\s*l\\s*14\\s*8)/i.test(dAttr)) {
+              if (/^(?:M\\s*5\\s*5\\s*a\\s*2\\s*2|M\\s*6\\s*3\\s*l\\s*14\\s*9|M\\s*5\\s*3\\s*l\\s*14\\s*9|M\\s*8\\s*5\\s*v\\s*14|M\\s*6\\s*4\\s*l\\s*14\\s*8|M\\s*7\\s*4\\s*v\\s*16)/i.test(dAttr)) {
                 return true;
               }
             }
           }
           return false;
         }
+        // Hydrate any already-tagged facade boxes whose thumbnail reveals a real YouTube/Vimeo/Dailymotion/VTurb URL
+        var existingFacades = document.querySelectorAll('[data-cx-video-box="true"]');
+        for (var ef = 0; ef < existingFacades.length; ef++) {
+          var efEl = existingFacades[ef];
+          if (efEl.getAttribute('data-cx-video-url') && efEl.getAttribute('data-cx-video-embed')) continue;
+          var efImg = efEl.querySelector ? efEl.querySelector('img') : null;
+          var efThumb = efEl.getAttribute('data-cx-video-thumb') || (efImg ? (efImg.getAttribute('src') || efImg.getAttribute('data-src') || '') : '');
+          var efParsed = efThumb ? inferVideoFromThumbInBridge(efThumb) : null;
+          if (efParsed) {
+            efEl.setAttribute('data-cx-video-url', efParsed.originalUrl);
+            efEl.setAttribute('data-cx-video-embed', efParsed.embedUrl);
+            efEl.setAttribute('data-cx-video-type', efParsed.provider);
+            if (efParsed.id) efEl.setAttribute('data-cx-video-id', efParsed.id);
+            if (efThumb && !efEl.getAttribute('data-cx-video-thumb')) efEl.setAttribute('data-cx-video-thumb', efThumb);
+          }
+        }
         var facadeCards = document.querySelectorAll('div, figure');
         for (var fc = 0; fc < facadeCards.length; fc++) {
           var card = facadeCards[fc];
           if (card.getAttribute('data-cx-video-box') === 'true' || (card.closest && card.closest('[data-cx-video-box="true"]'))) continue;
+          if (card.closest && card.closest('nav, .offer-topbar, [data-cx-preview-topbar="true"]')) continue;
           if (card.querySelector('iframe, video, [data-cx-video-box="true"], h1, h2, h3, form, table, ul, ol')) continue;
           var cardTxtLen = (card.textContent || '').replace(/\\s+/g, ' ').trim().length;
           if (cardTxtLen > 140) continue;
@@ -2378,12 +2499,14 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
           var cardHasBg = /background(?:-image)?\\s*:[^;]*url\\(/i.test(cardStyle);
           if (cardImgs.length === 0 && !cardHasBg) continue;
           if (cardImgs.length > 1) continue;
+          var imgSrc = cardImgs.length === 1 ? (cardImgs[0].getAttribute('src') || cardImgs[0].getAttribute('data-src') || '') : '';
+          var inferredCardVid = imgSrc ? inferVideoFromThumbInBridge(imgSrc) : null;
           var cTrigs = card.querySelectorAll('button, [role="button"], .play, [class*="play" i], [aria-label*="play" i], [aria-label*="reproduzir" i], [aria-label*="assistir" i], svg');
           var foundTrig = null;
           for (var ct = 0; ct < cTrigs.length; ct++) {
             if (isPlayTriggerNode(cTrigs[ct])) { foundTrig = cTrigs[ct]; break; }
           }
-          if (!foundTrig) continue;
+          if (!foundTrig && !inferredCardVid) continue;
           var hasTighterChild = false;
           for (var chIdx = 0; chIdx < card.children.length; chIdx++) {
             var ch = card.children[chIdx];
@@ -2400,13 +2523,19 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
           if (cr && (cr.width < 60 || cr.height < 60)) continue;
           if (!card.getAttribute('data-cx-id')) card.setAttribute('data-cx-id', 'cx-vid-auto-' + (autoVidIdx++));
           card.setAttribute('data-cx-video-box', 'true');
-          if (!card.getAttribute('data-cx-video-type')) card.setAttribute('data-cx-video-type', 'facade');
-          if (cardImgs.length === 1 && !card.getAttribute('data-cx-video-thumb')) {
-            var imgSrc = cardImgs[0].getAttribute('src') || cardImgs[0].getAttribute('data-src') || '';
-            if (imgSrc) card.setAttribute('data-cx-video-thumb', imgSrc);
+          if (inferredCardVid) {
+            card.setAttribute('data-cx-video-url', inferredCardVid.originalUrl);
+            card.setAttribute('data-cx-video-embed', inferredCardVid.embedUrl);
+            card.setAttribute('data-cx-video-type', inferredCardVid.provider);
+            if (inferredCardVid.id) card.setAttribute('data-cx-video-id', inferredCardVid.id);
+          } else if (!card.getAttribute('data-cx-video-type')) {
+            card.setAttribute('data-cx-video-type', 'facade');
           }
-          var trigBtn = foundTrig.closest ? (foundTrig.closest('button, [role="button"], .play, [class*="play" i]') || foundTrig) : foundTrig;
-          if (card.contains(trigBtn)) trigBtn.setAttribute('data-cx-video-trigger', 'true');
+          if (imgSrc && !card.getAttribute('data-cx-video-thumb')) card.setAttribute('data-cx-video-thumb', imgSrc);
+          if (foundTrig) {
+            var trigBtn = foundTrig.closest ? (foundTrig.closest('button, [role="button"], .play, [class*="play" i]') || foundTrig) : foundTrig;
+            if (card.contains(trigBtn)) trigBtn.setAttribute('data-cx-video-trigger', 'true');
+          }
         }
 
         // Tag custom video wrappers (lite-youtube, vturb-smartplayer, data-youtube-id, data-video-url, etc.)
@@ -2831,14 +2960,20 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
           resizeHandle.style.display = 'none';
           return;
         }
-        var placeInsideTop = rect.top < 48;
-        var mTop = placeInsideTop ? Math.max(8, rect.top + 8) : rect.top - 26;
+        var topBarBottom = getStickyTopBarBottom();
+        if (topBarBottom > 0 && rect.bottom <= topBarBottom + 4) {
+          moveHandle.style.display = 'none';
+          resizeHandle.style.display = 'none';
+          return;
+        }
+        var placeInsideTop = rect.top < Math.max(48, topBarBottom + 32);
+        var mTop = placeInsideTop ? Math.max(topBarBottom + 6, rect.top + 8) : rect.top - 26;
         var mLeft = Math.max(6, Math.min(window.innerWidth - 78, rect.left + (placeInsideTop ? 8 : -3)));
         moveHandle.style.display = 'inline-flex';
         moveHandle.style.top = mTop + 'px';
         moveHandle.style.left = mLeft + 'px';
 
-        var rTop = Math.max(4, Math.min(window.innerHeight - 18, rect.bottom - 5));
+        var rTop = Math.max(topBarBottom + 4, Math.min(window.innerHeight - 18, rect.bottom - 5));
         var rLeft = Math.max(4, Math.min(window.innerWidth - 18, rect.right - 5));
         resizeHandle.style.display = 'block';
         resizeHandle.style.top = rTop + 'px';
@@ -2984,9 +3119,12 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
               if (shieldedTarget) return shieldedTarget;
             }
             if (cur.getAttribute('data-cx-id')) {
-              var enclosingVideo = cur.closest ? cur.closest('[data-cx-video-box="true"]') : null;
-              if (enclosingVideo && enclosingVideo !== cur && enclosingVideo.getAttribute('data-cx-id')) {
-                return enclosingVideo;
+              var insideHeaderBar = cur.closest && cur.closest('nav, .offer-topbar, [data-cx-preview-topbar="true"]');
+              if (!insideHeaderBar) {
+                var enclosingVideo = cur.closest ? cur.closest('[data-cx-video-box="true"]') : null;
+                if (enclosingVideo && enclosingVideo !== cur && enclosingVideo.getAttribute('data-cx-id')) {
+                  return enclosingVideo;
+                }
               }
               return cur;
             }
@@ -3097,7 +3235,7 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
               el.style.setProperty('position', 'relative', 'important');
             }
           }
-          el.style.setProperty('z-index', '999', 'important');
+          el.style.setProperty('z-index', '20', 'important');
         }
         var anc = el.parentElement;
         while (anc && anc !== document.body && anc !== document.documentElement) {
@@ -3128,11 +3266,11 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
             anc.style.setProperty('clip-path', 'none', 'important');
             anc.style.setProperty('contain', 'none', 'important');
           }
-          var skipStack = tag === 'header' || tag === 'nav' || acs.position === 'fixed' || acs.position === 'sticky';
+          var skipStack = tag === 'header' || tag === 'nav' || acs.position === 'fixed' || acs.position === 'sticky' || anc.hasAttribute('data-cx-preview-topbar');
           if (!skipStack) {
             var zNum = (acs.zIndex && acs.zIndex !== 'auto') ? parseInt(acs.zIndex, 10) : NaN;
             var isIsolated = acs.isolation === 'isolate';
-            var hasLowZ = acs.position !== 'static' && !isNaN(zNum) && zNum < 60;
+            var hasLowZ = acs.position !== 'static' && !isNaN(zNum) && zNum < 10;
             var hasTransformOrFilter =
               (acs.transform && acs.transform !== 'none') ||
               (acs.translate && acs.translate !== 'none') ||
@@ -3147,7 +3285,7 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
               }
               anc.setAttribute('data-cx-unclip-layer', 'true');
               anc.style.setProperty('isolation', 'auto', 'important');
-              anc.style.setProperty('z-index', '60', 'important');
+              anc.style.setProperty('z-index', '10', 'important');
             }
           }
           anc = anc.parentElement;
@@ -3155,6 +3293,22 @@ export function buildLivePreviewSrcDoc(html: string, initialMode: 'checkouts' | 
       }
 
       function unclipAllMovedElements() {
+        getStickyTopBarBottom();
+        // Normalize any previously saved high z-index lifted elements so sticky promotion bars always stay on top
+        var oldLifted = document.querySelectorAll('[data-cx-lifted="true"]');
+        for (var oi = 0; oi < oldLifted.length; oi++) {
+          var ol = oldLifted[oi];
+          if (ol.style && parseInt(ol.style.getPropertyValue('z-index') || '0', 10) > 20) {
+            ol.style.setProperty('z-index', '20', 'important');
+          }
+        }
+        var oldLayers = document.querySelectorAll('[data-cx-unclip-layer="true"]');
+        for (var ly = 0; ly < oldLayers.length; ly++) {
+          var la = oldLayers[ly];
+          if (la.style && parseInt(la.style.getPropertyValue('z-index') || '0', 10) > 10) {
+            la.style.setProperty('z-index', '10', 'important');
+          }
+        }
         var moved = document.querySelectorAll('[data-cx-offset-x], [data-cx-offset-y], img[data-cx-box-width]');
         for (var i = 0; i < moved.length; i++) {
           var node = moved[i];

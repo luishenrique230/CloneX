@@ -11,6 +11,7 @@ export interface InlineVideoRect {
   width: number;
   height: number;
   borderRadius?: string;
+  clipTop?: number;
   visible: boolean;
 }
 
@@ -610,15 +611,20 @@ export const EditableCanvas = forwardRef<EditableCanvasHandle, EditableCanvasPro
                     : safeSrc;
                 const { top, left, width, height, borderRadius, visible } = inlineVideo.rect;
                 if (width < 16 || height < 16) return null;
+                const clipTop = Math.max(0, inlineVideo.rect.clipTop || 0);
+                const overlapTop = Math.max(0, clipTop - top);
+                const isHiddenBehindBar = overlapTop >= height - 16;
                 const safePoster =
                   inlineVideo.thumbUrl && isSafeHttpUrl(inlineVideo.thumbUrl)
                     ? inlineVideo.thumbUrl
                     : undefined;
-                const pillTop = top < 44 ? 8 : -34;
+                const pillTop = top - clipTop < 44 ? overlapTop + 8 : -34;
                 return (
                   <div
-                    className={`absolute z-30 shadow-xl ring-2 ring-[#2563EB] bg-black transition-opacity duration-75 ${
-                      visible ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+                    className={`absolute z-20 shadow-xl ring-2 ring-[#2563EB] bg-black transition-opacity duration-75 ${
+                      visible && !isHiddenBehindBar
+                        ? 'opacity-100 pointer-events-auto'
+                        : 'opacity-0 pointer-events-none'
                     }`}
                     style={{
                       top: `${top}px`,
@@ -626,6 +632,7 @@ export const EditableCanvas = forwardRef<EditableCanvasHandle, EditableCanvasPro
                       width: `${width}px`,
                       height: `${height}px`,
                       borderRadius: borderRadius && borderRadius !== '0px' ? borderRadius : '6px',
+                      clipPath: overlapTop > 0 ? `inset(${overlapTop}px 0 0 0)` : undefined,
                     }}
                   >
                     <div className="w-full h-full overflow-hidden" style={{ borderRadius: 'inherit' }}>

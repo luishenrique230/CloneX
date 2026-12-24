@@ -6,21 +6,28 @@ import {
   Loader2,
   LogOut,
   Mail,
+  MessageSquare,
   X,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import type { AdminPlanRecord } from '../shared/admin';
 import {
   formatPlanLimit,
   formatPlanPrice,
   getPlanDefinition,
+  getPlanDisplayName,
   PLAN_ORDER,
   PLANS,
+  TRIAL_ACCESS_LABEL,
 } from '../shared/plans';
 
 interface AccountModalProps {
   open: boolean;
   projectCount: number;
   upgradeNotice?: string | null;
+  subscriptionsEnabled?: boolean;
+  plans?: AdminPlanRecord[];
+  onContactEnterprise?: () => void;
   onClose: () => void;
   onSignOut: () => void;
 }
@@ -29,6 +36,9 @@ export function AccountModal({
   open,
   projectCount,
   upgradeNotice,
+  subscriptionsEnabled = false,
+  plans = [],
+  onContactEnterprise,
   onClose,
   onSignOut,
 }: AccountModalProps) {
@@ -60,11 +70,68 @@ export function AccountModal({
 
   if (!open || !user) return null;
 
-  const currentPlanId = profile?.plan || 'free';
-  const currentPlan = getPlanDefinition(currentPlanId);
-  const maxProjects = currentPlan.permissions.maxProjects;
+  const currentPlanId = profile?.plan || 'trial';
+  const currentPlanDef = getPlanDefinition(currentPlanId);
+  const isTrialAccess = currentPlanId === 'trial' || !currentPlanDef;
+
+  const displayPlans: Array<{
+    id: string;
+    name: string;
+    tagline: string;
+    priceMonthlyBRL: number;
+    contactOnly: boolean;
+    ctaLabel: string;
+    badgeLabel?: string;
+    highlighted: boolean;
+    active: boolean;
+    highlights: string[];
+  }> =
+    plans.length > 0
+      ? plans.map((p) => ({
+          id: p.id,
+          name: p.name,
+          tagline: p.tagline,
+          priceMonthlyBRL: p.priceMonthlyBRL,
+          contactOnly: Boolean(p.contactOnly),
+          ctaLabel: p.ctaLabel || (p.contactOnly ? 'Entrar em contato' : `Assinar ${p.name}`),
+          badgeLabel: p.badgeLabel || (p.highlighted ? 'Recomendado' : undefined),
+          highlighted: Boolean(p.highlighted),
+          active: Boolean(p.active),
+          highlights: p.features || [],
+        }))
+      : PLAN_ORDER.map((id) => {
+          const p = PLANS[id];
+          return {
+            id: p.id,
+            name: p.name,
+            tagline: p.tagline,
+            priceMonthlyBRL: p.priceMonthlyBRL,
+            contactOnly: Boolean(p.contactOnly),
+            ctaLabel: p.ctaLabel || (p.contactOnly ? 'Entrar em contato' : `Assinar ${p.name}`),
+            badgeLabel: p.badgeLabel,
+            highlighted: Boolean(p.highlighted),
+            active: p.active,
+            highlights: p.highlights,
+          };
+        });
+
+  const activeCustomPlan = displayPlans.find((p) => p.id === currentPlanId);
+  const maxProjects = !subscriptionsEnabled
+    ? -1
+    : typeof profile?.customMaxProjects === 'number'
+      ? profile.customMaxProjects
+      : (currentPlanDef?.permissions.maxProjects ?? 0);
+
   const usagePercent =
     maxProjects === -1 ? 10 : Math.min(100, Math.round((projectCount / Math.max(maxProjects, 1)) * 100));
+
+  const currentPriceText = isTrialAccess
+    ? 'Sem cobrança'
+    : activeCustomPlan
+      ? formatPlanPrice(activeCustomPlan.priceMonthlyBRL, activeCustomPlan.contactOnly)
+      : currentPlanDef
+        ? formatPlanPrice(currentPlanDef.priceMonthlyBRL, currentPlanDef.contactOnly)
+        : 'Sob consulta';
 
   const initials = (profile?.displayName || user.email || 'U')
     .trim()
@@ -108,7 +175,7 @@ export function AccountModal({
       aria-modal="true"
       aria-labelledby="account-modal-title"
     >
-      <div className="w-full max-w-3xl max-h-[90vh] bg-white border border-[#E5E5E5] rounded-2xl shadow-[0_24px_80px_-24px_rgba(10,10,10,0.28)] flex flex-col overflow-hidden">
+      <div className="w-full max-w-4xl max-h-[90vh] bg-white border border-[#E5E5E5] rounded-2xl shadow-[0_24px_80px_-24px_rgba(10,10,10,0.28)] flex flex-col overflow-hidden">
         <div className="px-6 py-4 border-b border-[#E5E5E5] flex items-center justify-between gap-4 shrink-0">
           <div>
             <h2
@@ -118,7 +185,7 @@ export function AccountModal({
               Conta e planos
             </h2>
             <p className="text-xs text-[#525252]">
-              Gerencie seu perfil e confira os limites do seu plano atual.
+              Gerencie seu perfil e confira os planos da plataforma.
             </p>
           </div>
           <button
@@ -136,6 +203,17 @@ export function AccountModal({
             <div className="p-4 rounded-xl border border-[#0A0A0A] bg-[#FAFAFA] flex items-start gap-2.5 text-xs text-[#0A0A0A]">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{upgradeNotice}</span>
+            </div>
+          )}
+
+          {!subscriptionsEnabled && (
+            <div className="p-4 rounded-xl border border-[#E5E5E5] bg-[#FAFAFA] flex items-start gap-2.5 text-xs text-[#525252]">
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-[#0A0A0A]" />
+              <span>
+                <strong className="text-[#0A0A0A]">Acesso de teste liberado.</strong> As
+                assinaturas estão temporariamente desativadas enquanto a plataforma está em fase de
+                testes — nenhuma cobrança é exigida neste momento.
+              </span>
             </div>
           )}
 
@@ -198,23 +276,19 @@ export function AccountModal({
                   {savingName ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : 'Salvar nome'}
                 </button>
               </form>
-              {nameFeedback && (
-                <p className="text-xs text-[#525252]">{nameFeedback.text}</p>
-              )}
+              {nameFeedback && <p className="text-xs text-[#525252]">{nameFeedback.text}</p>}
             </div>
 
             <div className="md:col-span-5 flex flex-col justify-between p-4 rounded-xl border border-[#E5E5E5] bg-white space-y-3">
               <div>
                 <p className="text-[10px] font-semibold tracking-[0.14em] uppercase text-[#737373]">
-                  Plano ativo
+                  Situação da conta
                 </p>
                 <div className="mt-1 flex items-baseline justify-between gap-2">
                   <p className="font-display font-extrabold text-xl text-[#0A0A0A]">
-                    {currentPlan.name}
+                    {isTrialAccess ? TRIAL_ACCESS_LABEL : getPlanDisplayName(currentPlanId)}
                   </p>
-                  <span className="text-xs font-medium text-[#525252]">
-                    {formatPlanPrice(currentPlan.priceMonthlyBRL)}
-                  </span>
+                  <span className="text-xs font-medium text-[#525252]">{currentPriceText}</span>
                 </div>
               </div>
 
@@ -222,7 +296,7 @@ export function AccountModal({
                 <div className="flex items-center justify-between text-xs">
                   <span className="text-[#525252]">Projetos salvos</span>
                   <span className="font-mono font-semibold text-[#0A0A0A] tabular-nums">
-                    {projectCount} / {formatPlanLimit(maxProjects)}
+                    {projectCount} / {!subscriptionsEnabled ? 'Teste livre' : formatPlanLimit(maxProjects)}
                   </span>
                 </div>
                 <div className="h-1.5 rounded-full bg-[#F0F0F0] overflow-hidden">
@@ -232,7 +306,11 @@ export function AccountModal({
                   />
                 </div>
                 <p className="text-[11px] text-[#737373]">
-                  Limite de {formatPlanLimit(currentPlan.permissions.maxClonesPerDay)} clonagens por dia.
+                  {!subscriptionsEnabled
+                    ? 'Limites serão ativados quando o sistema de assinaturas for ligado.'
+                    : currentPlanDef
+                      ? `Limite de ${formatPlanLimit(currentPlanDef.permissions.maxClonesPerDay)} clonagens por dia.`
+                      : 'Nenhuma assinatura paga ativa no momento.'}
                 </p>
               </div>
             </div>
@@ -240,51 +318,68 @@ export function AccountModal({
 
           {/* Comparativo de Planos */}
           <section className="space-y-3">
-            <div className="flex items-baseline justify-between gap-2">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
               <h3 className="font-display font-bold text-sm text-[#0A0A0A]">
-                Planos disponíveis
+                Estrutura de planos
               </h3>
               <p className="text-[11px] text-[#737373]">
-                As permissões são validadas diretamente no servidor e nas regras do Firestore.
+                {subscriptionsEnabled
+                  ? 'Permissões e limites validados no servidor.'
+                  : 'Planos desativados temporariamente durante a fase de testes.'}
               </p>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              {PLAN_ORDER.map((planId) => {
-                const plan = PLANS[planId];
-                const isCurrent = plan.id === currentPlanId;
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {displayPlans.map((plan) => {
+                const isCurrent = !isTrialAccess && plan.id === currentPlanId;
+                const isRecommended = plan.highlighted;
+                const isDeactivated = !plan.active || !subscriptionsEnabled;
+
                 return (
                   <div
                     key={plan.id}
-                    className={`p-4 rounded-xl border flex flex-col justify-between gap-4 ${
-                      isCurrent
+                    className={`relative p-5 rounded-xl border flex flex-col justify-between gap-5 ${
+                      isRecommended || isCurrent
                         ? 'border-[#0A0A0A] bg-[#FAFAFA]'
                         : 'border-[#E5E5E5] bg-white'
                     }`}
                   >
-                    <div className="space-y-2">
+                    <div className="space-y-2.5">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-display font-bold text-sm text-[#0A0A0A]">
+                        <span className="font-display font-bold text-base text-[#0A0A0A]">
                           {plan.name}
                         </span>
-                        {isCurrent && (
+                        {isCurrent ? (
                           <span className="text-[10px] font-semibold uppercase tracking-wider text-[#0A0A0A]">
                             Atual
                           </span>
-                        )}
+                        ) : isRecommended && plan.badgeLabel ? (
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-white bg-[#0A0A0A] px-2 py-0.5 rounded">
+                            {plan.badgeLabel}
+                          </span>
+                        ) : isDeactivated ? (
+                          <span className="text-[10px] font-medium uppercase tracking-wider text-[#737373]">
+                            Em breve
+                          </span>
+                        ) : null}
                       </div>
-                      <p className="font-display font-extrabold text-lg text-[#0A0A0A] tabular-nums">
-                        {formatPlanPrice(plan.priceMonthlyBRL)}
-                      </p>
-                      <p className="text-[11px] text-[#525252] leading-snug">{plan.tagline}</p>
 
-                      <ul className="pt-2 space-y-1.5">
+                      <p className="font-display font-extrabold text-xl text-[#0A0A0A] tabular-nums">
+                        {formatPlanPrice(plan.priceMonthlyBRL, plan.contactOnly)}
+                      </p>
+
+                      <p className="text-xs text-[#525252] leading-snug">{plan.tagline}</p>
+
+                      <ul className="pt-2 space-y-2">
                         {plan.highlights.map((item) => (
                           <li
                             key={item}
-                            className="flex items-start gap-1.5 text-[11px] text-[#0A0A0A] leading-snug"
+                            className="flex items-start gap-2 text-xs text-[#0A0A0A] leading-snug"
                           >
-                            <Check className="w-3 h-3 shrink-0 mt-0.5 text-[#0A0A0A]" strokeWidth={2.5} />
+                            <Check
+                              className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#0A0A0A]"
+                              strokeWidth={2.5}
+                            />
                             <span>{item}</span>
                           </li>
                         ))}
@@ -293,13 +388,30 @@ export function AccountModal({
 
                     <div className="pt-1">
                       {isCurrent ? (
-                        <div className="w-full py-2 rounded-lg text-center text-[11px] font-semibold bg-[#0A0A0A] text-white">
+                        <div className="w-full py-2.5 rounded-lg text-center text-xs font-semibold bg-[#0A0A0A] text-white">
                           Plano atual
                         </div>
-                      ) : (
-                        <div className="w-full py-2 rounded-lg text-center text-[11px] font-medium border border-[#E5E5E5] text-[#525252] bg-[#FAFAFA]">
-                          Ativação via billing
+                      ) : plan.contactOnly ? (
+                        <button
+                          type="button"
+                          onClick={() => onContactEnterprise?.()}
+                          className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-lg text-xs font-semibold bg-[#0A0A0A] text-white hover:bg-[#171717] transition-colors"
+                        >
+                          <MessageSquare className="w-3.5 h-3.5" />
+                          <span>{plan.ctaLabel || 'Entrar em contato'}</span>
+                        </button>
+                      ) : isDeactivated ? (
+                        <div className="w-full py-2.5 rounded-lg text-center text-xs font-medium border border-[#E5E5E5] text-[#737373] bg-[#FAFAFA]">
+                          Desativado (em testes)
                         </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onContactEnterprise?.()}
+                          className="w-full py-2.5 rounded-lg text-xs font-semibold border border-[#0A0A0A] text-[#0A0A0A] hover:bg-[#0A0A0A] hover:text-white transition-colors"
+                        >
+                          {plan.ctaLabel || `Solicitar ${plan.name}`}
+                        </button>
                       )}
                     </div>
                   </div>
